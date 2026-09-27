@@ -139,7 +139,11 @@ async def _run_locked(cfg: Config, log: Logger, client: AsyncClient, exchange: P
         elif t == "replayed" and e.get("delivered"):
             log.info("replay done", {"delivered": e["delivered"]})
         elif t == "replaced":
-            log.warn("another bot using this API account took over the stream (one per account; the newest API connection wins) — stop the other one")
+            log.error("another client of this PMWallets account took the fill stream over (pmwallets.takeover) — this bot stops")
+        elif t == "blocked":
+            log.error("another client of this PMWallets account already holds the fill stream (one per account; the first one keeps it). Stop it, or set pmwallets.takeover: true to replace it")
+        elif t == "restarting":
+            log.info("PMWallets is restarting the stream; reconnecting now")
         elif t == "disconnected":
             log.warn("stream disconnected; reconnecting", {"code": e["code"], **({"reason": e["reason"]} if e.get("reason") else {})})
         elif t == "error":
@@ -152,7 +156,7 @@ async def _run_locked(cfg: Config, log: Logger, client: AsyncClient, exchange: P
             stop_event.set()
 
     stream = FillStream(client=client, on_fill=engine.on_fill, on_event=on_event,
-                        store=FileStateStore(Path(cfg.dataDir) / f"stream.{cfg.mode}.json"))
+                        store=FileStateStore(Path(cfg.dataDir) / f"stream.{cfg.mode}.json"), takeover=cfg.pmwallets.takeover)
 
     if state.pending_orders() or state.pending_exits():
         log.info("resuming unfinished work from the last run", {"unconfirmedOrders": len(state.pending_orders()), "exits": len(state.pending_exits())})

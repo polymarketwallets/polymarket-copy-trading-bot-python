@@ -481,7 +481,7 @@ name = "exceptiongroup"
 version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.11'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/50/79/66800aadf48771f6b62f7eb014e352e5d06856655206165d775e675a02c9/exceptiongroup-1.3.1.tar.gz", hash = "sha256:8b412432c6055b0b7d14c310000ae93352ed6754f70fa8f7c34141f91c4e3219", size = 30371, upload-time = "2025-11-21T23:01:54.787Z" }
 wheels = [
@@ -620,21 +620,21 @@ wheels = [
 
 [[package]]
 name = "pmwallets"
-version = "0.2.0"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "websockets", version = "17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ff/b6/39ceb362518e3e7a1a97941ba1cda0e1418fc6f107a1c61e14c9cdd89bf5/pmwallets-0.2.0.tar.gz", hash = "sha256:15e6656e919f8203f8adfa15e535c2083034db343e06edbd004d596970c1be12", size = 17224, upload-time = "2026-09-26T10:07:35.739Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/68/c9/1191484f37a3c4a15aaa4e93054f8b6db0441e1ce8f4ddb140bc1d8dab0e/pmwallets-0.3.0.tar.gz", hash = "sha256:b808154fe4def97735c49303ee2b739b43296816c9b1bd862a624d4ecb702f57", size = 54367, upload-time = "2026-09-27T21:22:31.07Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/90/fd/b23c63f7739c24df06e7a4cad86d25b04e44e4db4802eefae375659cf86a/pmwallets-0.2.0-py3-none-any.whl", hash = "sha256:70eb1a014916d624fb3452dd327066fb927e24e58ffac8f9779e903e0423cf55", size = 13346, upload-time = "2026-09-26T10:07:34.224Z" },
+    { url = "https://files.pythonhosted.org/packages/04/76/91aa746aee7c514a5c98c7b98b551a9fceb79a49ea07b5cd196ae94ae874/pmwallets-0.3.0-py3-none-any.whl", hash = "sha256:ce75d791b6b1aea42610d56de7c06d603d3423b51223beb5e13974094b0f6262", size = 14627, upload-time = "2026-09-27T21:22:29.52Z" },
 ]
 
 [[package]]
 name = "pmwallets-copytrade"
-version = "0.1.6"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "eth-abi" },
@@ -656,7 +656,7 @@ requires-dist = [
     { name = "eth-abi", specifier = ">=5" },
     { name = "eth-utils", specifier = ">=4" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "pmwallets", specifier = ">=0.1.0" },
+    { name = "pmwallets", specifier = ">=0.3.0" },
     { name = "py-clob-client-v2", specifier = ">=1.1.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },

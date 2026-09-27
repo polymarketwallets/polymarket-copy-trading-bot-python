@@ -59,6 +59,8 @@ class PolymarketConfig:
 class PmwConfig:
     apiKey: str
     baseUrl: str = "https://api.pmwallets.com"
+    # replace whichever API client of this account holds the fill stream (default: refuse to start next to it)
+    takeover: bool = False
 
 
 @dataclass
@@ -158,7 +160,7 @@ def _list_of(v: Any, path: str) -> list[Any]:
 # every key the config may contain — anything else is a typo, and a typo must not silently become a default
 ALLOWED = {
     "top": ["mode", "pmwallets", "polymarket", "targets", "copy", "risk", "dataDir"],
-    "pmwallets": ["apiKey", "baseUrl"],
+    "pmwallets": ["apiKey", "baseUrl", "takeover"],
     "polymarket": ["clobUrl", "privateKey", "signatureType", "funderAddress", "apiKey", "apiSecret", "apiPassphrase"],
     "copy": [f.name for f in fields(CopyConfig)],
     "risk": [f.name for f in fields(RiskConfig)],
@@ -211,7 +213,8 @@ def build_config(raw: Any) -> Config:
 
     c = Config(
         mode=raw["mode"] if raw.get("mode") is not None else "dry-run",
-        pmwallets=PmwConfig(apiKey=pmw.get("apiKey"), baseUrl=pmw["baseUrl"] if pmw.get("baseUrl") is not None else "https://api.pmwallets.com"),
+        pmwallets=PmwConfig(apiKey=pmw.get("apiKey"), baseUrl=pmw["baseUrl"] if pmw.get("baseUrl") is not None else "https://api.pmwallets.com",
+                            takeover=pmw["takeover"] if "takeover" in pmw else False),
         polymarket=_merge(PolymarketConfig, poly_raw),
         targets=targets,
         copy=_merge(CopyConfig, copy_raw),
@@ -224,6 +227,14 @@ def build_config(raw: Any) -> Config:
         raise ValueError(f"mode must be dry-run or live, got {_shown(c.mode)}")
     if not isinstance(c.pmwallets.apiKey, str) or not c.pmwallets.apiKey.startswith("pmw_"):
         raise ValueError("pmwallets.apiKey is required (pmw_…, from https://pmwallets.com/keys)")
+    # the loader keeps every scalar a string, so `true` arrives as "true"
+    tk = c.pmwallets.takeover
+    if tk is True or tk == "true":
+        c.pmwallets.takeover = True
+    elif tk is False or tk == "false":
+        c.pmwallets.takeover = False
+    else:
+        raise ValueError("pmwallets.takeover must be true or false")
 
     cp = c.copy
     # validated AND written back as numbers: YAML allows "60" and both implementations must compute with 60

@@ -12,6 +12,7 @@ def test_defaults():
     c = build_config(KEY)
     assert c.mode == "dry-run"
     assert (c.copy.orderSizeUsdc, c.copy.maxBuysPerOutcome, c.copy.minPrice, c.copy.maxPrice, c.copy.minBookDepthUsdc) == (10, 3, 0.05, 0.95, 50)
+    assert c.pmwallets.takeover is False  # never take another client's stream unless asked
 
 
 def test_live_needs_key_explicit_account_type_and_funder():
@@ -114,7 +115,7 @@ def test_shared_config_contract():
             return [clean(x) for x in v]
         return v
 
-    got = clean({"mode": c.mode, "polymarket": asdict(c.polymarket), "targets": [asdict(t) for t in c.targets],
+    got = clean({"mode": c.mode, "pmwallets": {"takeover": c.pmwallets.takeover}, "polymarket": asdict(c.polymarket), "targets": [asdict(t) for t in c.targets],
                  "copy": asdict(c.copy), "risk": asdict(c.risk), "dataDir": c.dataDir})
     assert got == expected
     # counts come back as ints, not "2" or 2.0
