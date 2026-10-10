@@ -34,7 +34,7 @@ def fill(**o):
     f = {
         "eventId": f"137:{n}:0xh:0xtx{n}:1", "chain": 137, "entityId": T1, "wallet": T1, "ts": "2026-09-24 11:59:50",
         "block": 1000 + n, "blockHash": "0xh", "txHash": f"0xtx{n}", "logIndex": 1, "exchange": "pm_ctf_v2",
-        "side": "BUY", "role": "taker", "tokenId": "TOK", "price": "0.500000", "shares": "100000000", "usdc": "50000000", "fee": "0",
+        "side": "BUY", "role": "taker", "tokenId": "1001", "price": "0.500000", "shares": "100000000", "usdc": "50000000", "fee": "0",
     }
     f.update(o)
     return f
@@ -48,8 +48,8 @@ class FakeExchange:
     can_trade = True
 
     def __init__(self):
-        self.market_ = Market("CID", "Will it?", False, True, True, "2026-12-31T00:00:00Z", [Token("TOK", "Yes")])
-        self.book = Book("TOK", bids=[Level(to_micro("0.49"), to_micro("1000"))], asks=[Level(to_micro("0.51"), to_micro("1000"))],
+        self.market_ = Market("CID", "Will it?", False, True, True, "2026-12-31T00:00:00Z", [Token("1001", "Yes")])
+        self.book = Book("1001", bids=[Level(to_micro("0.49"), to_micro("1000"))], asks=[Level(to_micro("0.51"), to_micro("1000"))],
                          tickSize=to_micro("0.01"), minOrderSize=to_micro("5"))
         self.buys, self.sells = [], []
         self.buy_result = filled("o1")
@@ -58,6 +58,7 @@ class FakeExchange:
         self.late_fill = TradeFill()
         self.fills_calls = []
         self.balance_fails = 0
+        self.v2s = []  # the protocol flag each order and balance read was given, in call order
 
     async def condition_id_for(self, token_id):
         return "CID"
@@ -68,11 +69,13 @@ class FakeExchange:
     async def orderbook(self, token_id):
         return self.book
 
-    async def buy_fok(self, token_id, condition_id, limit, shares):
+    async def buy_fok(self, token_id, condition_id, limit, shares, v2):
+        self.v2s.append(("buy", v2))
         self.buys.append((limit, shares))
         return self.buy_result(shares, limit)
 
-    async def sell_fak(self, token_id, condition_id, limit, shares):
+    async def sell_fak(self, token_id, condition_id, limit, shares, v2):
+        self.v2s.append(("sell", v2))
         self.sells.append((limit, shares))
         return self.sell_result(shares, limit)
 
@@ -80,7 +83,8 @@ class FakeExchange:
         self.fills_calls.append(order_id)
         return self.late_fill
 
-    async def token_balance(self, token_id):
+    async def token_balance(self, token_id, v2):
+        self.v2s.append(("balance", v2))
         if self.balance_fails > 0:
             self.balance_fails -= 1
             raise RuntimeError("timeout")
@@ -124,7 +128,7 @@ async def test_dry_run_buy(tmp_path):
     await h.engine.on_fill(fill(), WS)
     assert h.last()["decision"] == "dry_run_buy" and h.last()["fillPrice"] == 0.51
     assert re.match(r"^\d{4}-\d{2}-\d{2}T", h.last()["at"]), "the decision log line keeps its timestamp"
-    p = h.state.position(T1, "TOK")
+    p = h.state.position(T1, "1001")
     assert p["shares"] == "19000000"  # $10 / 0.51 = 19.6, but at 0.51 only whole shares land on the cent grid
     assert p["buyCount"] == 1
     assert h.ex.buys == []
@@ -135,7 +139,7 @@ async def test_live_buy_net_shares(tmp_path):
     h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 10_000, shares - 20_000)
     await h.engine.on_fill(fill(), WS)
     assert h.ex.buys == [(to_micro("0.51"), 19_000_000)]
-    assert h.state.position(T1, "TOK")["shares"] == str(19_000_000 - 20_000)
+    assert h.state.position(T1, "1001")["shares"] == str(19_000_000 - 20_000)
     assert h.last()["decision"] == "bought" and h.last()["orderId"] == "o1"
     assert h.state.spent_today(datetime.fromtimestamp(NOW / 1000, timezone.utc)) == 19_000_000 * 510_000 // 1_000_000
 
@@ -208,7 +212,7 @@ async def test_dca_and_position_caps(tmp_path):
     h = H(tmp_path, {"copy": {"maxBuysPerOutcome": 2, "maxOpenPositionsPerTarget": 1}})
     for _ in range(3):
         await h.engine.on_fill(fill(), WS)
-    await h.engine.on_fill(fill(tokenId="OTHER"), WS)
+    await h.engine.on_fill(fill(tokenId="1003"), WS)
     assert [d["decision"] for d in h.decisions()] == ["dry_run_buy", "dry_run_buy", "skipped_max_buys_per_outcome", "skipped_target_position_cap"]
 
 
@@ -238,14 +242,14 @@ def unknown_post():
 async def test_unconfirmed_buys_hold_budget_and_position_slot(tmp_path):
     h = H(tmp_path / "a", {**LIVE, "risk": {"maxDailySpendUsdc": 15}})
     h.ex.buy_result = unknown_post()
-    await h.engine.on_fill(fill(tokenId="TOK"), WS)
-    await h.engine.on_fill(fill(tokenId="TOK2"), WS)
+    await h.engine.on_fill(fill(tokenId="1001"), WS)
+    await h.engine.on_fill(fill(tokenId="1002"), WS)
     assert h.kinds()[-1] == "skipped_daily_spend_cap"
     assert len(h.ex.buys) == 1
     g = H(tmp_path / "b", {**LIVE, "copy": {"maxOpenPositions": 1}})
     g.ex.buy_result = unknown_post()
-    await g.engine.on_fill(fill(tokenId="TOK"), WS)
-    await g.engine.on_fill(fill(tokenId="TOK2"), WS)
+    await g.engine.on_fill(fill(tokenId="1001"), WS)
+    await g.engine.on_fill(fill(tokenId="1002"), WS)
     assert g.kinds()[-1] == "skipped_position_cap"
 
 
@@ -268,25 +272,25 @@ async def test_order_handed_to_the_operator_keeps_its_reservation(tmp_path):
     assert re.search(r"0xa .*0xb", p["needsReconcile"])
     # the $9.69 it may have spent still counts: another $10 BUY would break the $15 cap
     h.ex.buy_result = filled("o2")
-    await h.engine.on_fill(fill(tokenId="TOK2", ts=ts_at(h.clock["t"])), WS)
+    await h.engine.on_fill(fill(tokenId="1002", ts=ts_at(h.clock["t"])), WS)
     assert h.last()["decision"] == "skipped_daily_spend_cap"
     # the operator checks polymarket.com: it did fill
     await h.engine.reconcile(p["key"], (19_000_000, 9_690_000))
     assert h.state.pending_orders() == []
-    assert h.state.position(T1, "TOK")["shares"] == "19000000"
+    assert h.state.position(T1, "1001")["shares"] == "19000000"
     assert h.last()["decision"] == "reconciled" and h.last()["filled"] == 19
 
 
 async def test_pending_order_from_an_older_build_fails_closed(tmp_path):
     h = H(tmp_path, LIVE)
     h.state.file.write_text(json.dumps({"version": 1, "positions": {}, "processed": [], "handledTx": [], "spend": {"day": "", "usdc": "0"},
-                                         "pendingOrders": [{"key": "buy|old", "side": "buy", "orderId": None, "target": T1, "tokenId": "TOK",
+                                         "pendingOrders": [{"key": "buy|old", "side": "buy", "orderId": None, "target": T1, "tokenId": "1001",
                                                             "conditionId": "CID", "sentAt": NOW, "attempts": 0, "nextAt": NOW}],
                                          "pendingExits": [], "bookedOrderIds": []}))
     again = h.restart()
     st = BotState(h.dir, "live")
     assert "older build" in st.pending_orders()[0]["needsReconcile"]
-    await again.on_fill(fill(tokenId="TOK2"), WS)
+    await again.on_fill(fill(tokenId="1002"), WS)
     assert h.last()["decision"] == "skipped_reconcile_required"
     h.clock["t"] += 60 * 60_000
     await again.tick()
@@ -300,7 +304,7 @@ async def test_killed_order_that_filled_is_booked_by_tick_even_after_restart(tmp
     h = H(tmp_path, LIVE)
     h.ex.buy_result = killed(reason="order couldn't be fully filled")
     await h.engine.on_fill(fill(), WS)
-    assert h.state.position(T1, "TOK") is None
+    assert h.state.position(T1, "1001") is None
     assert [(p["orderId"], p["side"]) for p in h.state.pending_orders()] == [("o9", "buy")]
     again = h.restart()  # the process restarts before the re-check is due
     h.ex.late_fill = TradeFill(12_000_000, 6_120_000, 0, 0, ["o9"])
@@ -310,7 +314,7 @@ async def test_killed_order_that_filled_is_booked_by_tick_even_after_restart(tmp
     await again.tick()
     assert h.ex.fills_calls == ["o9"]
     st = BotState(h.dir, "live")
-    assert st.position(T1, "TOK")["shares"] == "12000000"
+    assert st.position(T1, "1001")["shares"] == "12000000"
     assert st.pending_orders() == []
     assert st.is_booked("o9")
     assert h.last()["decision"] == "late_fill"
@@ -344,8 +348,8 @@ async def test_two_targets_two_unanswered_orders_only_second_filled(tmp_path):
     second = next(p for p in h.state.pending_orders() if p["target"] == T2)
     await h.engine.reconcile(second["key"], (19_000_000, 9_690_000))
     await h.engine.reconcile(h.state.pending_orders()[0]["key"], None)
-    assert h.state.position(T2, "TOK")["shares"] == "19000000"
-    assert h.state.position(T1, "TOK") is None
+    assert h.state.position(T2, "1001")["shares"] == "19000000"
+    assert h.state.position(T1, "1001") is None
 
 
 async def test_gives_up_only_after_repeated_empty_lookups_over_5_minutes(tmp_path):
@@ -368,7 +372,7 @@ async def test_sell_capped_at_balance(tmp_path):
     h.ex.balance = 10_000_000  # less than the 19 we think we hold
     await h.engine.on_fill(fill(side="SELL"), WS)
     assert h.ex.sells == [(to_micro("0.49"), 10_000_000)]
-    assert h.state.position(T1, "TOK")["shares"] == "9000000"
+    assert h.state.position(T1, "1001")["shares"] == "9000000"
     assert h.kinds()[-3:] == ["exit_queued", "sell_submitted", "sold"]
     assert len(h.state.pending_exits()) == 1  # 9 shares still booked: keep trying
 
@@ -380,7 +384,7 @@ async def test_never_sells_shares_booked_to_another_target(tmp_path):
     h.ex.balance = 25_000_000  # books say 19 + 19; someone sold 13 by hand
     await h.engine.on_fill(fill(entityId=T1, side="SELL"), WS)
     assert h.ex.sells == [(to_micro("0.49"), 6_000_000)]  # 25 − T2's 19
-    assert h.state.position(T2, "TOK")["shares"] == "19000000"
+    assert h.state.position(T2, "1001")["shares"] == "19000000"
 
 
 async def test_blocks_and_asks_for_reconcile_when_all_left_is_others(tmp_path):
@@ -408,7 +412,7 @@ async def test_zero_balance_right_after_a_late_fill_is_not_nothing_to_sell(tmp_p
     h.ex.balance = 0  # the balance endpoint has not caught up
     h.clock["t"] += 1_000
     await h.engine.tick()  # books the late BUY, exit sees 0
-    assert h.state.position(T1, "TOK")["shares"] == "19000000"
+    assert h.state.position(T1, "1001")["shares"] == "19000000"
     assert len(h.state.pending_exits()) == 1
     again = h.restart()  # …and it survives a restart
     h.ex.balance = 19_000_000
@@ -601,7 +605,7 @@ async def test_never_sells_another_targets_position(tmp_path):
     await h.engine.on_fill(fill(), WS)
     await h.engine.on_fill(fill(entityId=T2, side="SELL"), WS)
     assert h.last()["decision"] == "skipped_no_position"
-    assert h.state.position(T1, "TOK") is not None
+    assert h.state.position(T1, "1001") is not None
 
 
 async def test_dry_run_sell(tmp_path):
@@ -641,7 +645,7 @@ async def test_reconcile_refuses_amounts_the_order_could_not_have_produced(tmp_p
 async def test_settlement_sweep(tmp_path):
     h = H(tmp_path)
     await h.engine.on_fill(fill(), WS)
-    h.ex.market_ = Market("CID", "Will it?", True, True, True, "2026-12-31T00:00:00Z", [Token("TOK", "Yes", winner=True)])
+    h.ex.market_ = Market("CID", "Will it?", True, True, True, "2026-12-31T00:00:00Z", [Token("1001", "Yes", winner=True)])
     await h.engine.sweep_settled()
     assert h.state.positions() == []
     last = h.last()
@@ -666,3 +670,76 @@ def test_instance_lock_reads_a_node_lock_held_by_a_live_process(tmp_path):
     (tmp_path / "lock.live").write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "startedAt": "2026-09-24T12:00:00.000Z"}))
     with pytest.raises(RuntimeError, match="another pmwallets-copytrade"):
         InstanceLock(str(tmp_path), "live").acquire()
+
+
+# ── Polymarket V2 markets
+V2 = "456322662693127080402085893806415780684933579476723864069977356327020658688"
+CTF = "69515744437473089728151261939146426925489297565662421305942992110046228478629"
+COMBO = "1628948707922995775031622509772078765406110626872621424817699628095377506304"
+
+
+def v2_market(h, token_id, version):
+    from dataclasses import replace
+    h.ex.market_ = replace(h.ex.market_, version=version, tokens=[Token(token_id, "Up")])
+    h.ex.book = replace(h.ex.book, tokenId=token_id)
+
+
+async def test_v2_position_buys_and_sells_on_the_v2_path(tmp_path):
+    h = H(tmp_path, LIVE)
+    v2_market(h, V2, "v2")
+    await h.engine.on_fill(fill(tokenId=V2), WS)
+    assert h.last()["decision"] == "bought"
+    await h.engine.on_fill(fill(tokenId=V2, side="SELL"), WS)
+    assert h.kinds()[-4:] == ["exit_queued", "sell_submitted", "sold", "exit_done"]
+    assert h.ex.v2s == [("buy", True), ("balance", True), ("sell", True)]
+
+
+async def test_ctf_market_stays_on_the_ctf_path(tmp_path):
+    h = H(tmp_path, LIVE)
+    v2_market(h, CTF, "v1")
+    await h.engine.on_fill(fill(tokenId=CTF), WS)
+    await h.engine.on_fill(fill(tokenId=CTF, side="SELL"), WS)
+    assert h.ex.v2s == [("buy", False), ("balance", False), ("sell", False)]
+
+
+async def test_combo_is_skipped_before_any_lookup_either_side(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(tokenId=COMBO), WS)
+    await h.engine.on_fill(fill(tokenId=COMBO, side="SELL"), WS)
+    assert h.kinds() == ["skipped_combo", "skipped_combo"]
+    assert h.ex.v2s == []
+
+
+async def test_an_id_not_in_canonical_form_is_skipped_before_any_lookup_either_side(tmp_path):
+    h = H(tmp_path, LIVE)
+    for token_id in ("0" + V2, "0x010244fc458730a0481ec6b69383fde885000000000000000000000000000000", " " + CTF):
+        await h.engine.on_fill(fill(tokenId=token_id), WS)
+        await h.engine.on_fill(fill(tokenId=token_id, side="SELL"), WS)
+    assert h.kinds() == ["skipped_invalid_token_id"] * 6
+    assert h.ex.v2s == []
+
+
+@pytest.mark.parametrize("token_id,version", [(CTF, "v2"), (V2, "v1"), (V2, None), (V2, "v9")])
+@pytest.mark.parametrize("raw", [LIVE, {}], ids=["live", "dry-run"])
+async def test_market_and_id_disagree_nothing_is_bought(tmp_path, token_id, version, raw):
+    h = H(tmp_path, raw)
+    v2_market(h, token_id, version)
+    await h.engine.on_fill(fill(tokenId=token_id), WS)
+    assert h.last()["decision"] == "skipped_market_version"
+    assert h.ex.buys == []
+    assert h.state.positions() == []
+
+
+async def test_exit_whose_market_no_longer_fits_its_id_is_retried_not_guessed(tmp_path):
+    from dataclasses import replace
+    h = H(tmp_path, LIVE)
+    v2_market(h, V2, "v2")
+    await h.engine.on_fill(fill(tokenId=V2), WS)
+    h.ex.market_ = replace(h.ex.market_, version=None)
+    await h.engine.on_fill(fill(tokenId=V2, side="SELL"), WS)
+    assert h.last()["decision"] == "exit_retry_market_version"
+    assert h.ex.sells == []
+    h.ex.market_ = replace(h.ex.market_, version="v2")
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert len(h.ex.sells) == 1

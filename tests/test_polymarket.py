@@ -6,10 +6,14 @@ import pytest
 from py_clob_client_v2.exceptions import PolyApiException
 
 from pmwallets_copytrade.config import PolymarketConfig
-from pmwallets_copytrade.polymarket import OrderMatch, PolymarketGateway, attribute_fills, classify_post
+from pmwallets_copytrade.polymarket import (
+    CONDITIONAL_V2, EXCHANGE_V3, Market, OrderMatch, PolymarketGateway, attribute_fills, classify_post, exchange_v3_approval, id_kind,
+    market_protocol, order_asset,
+)
 from pmwallets_copytrade.units import to_micro
 
 CASES = json.loads((Path(__file__).resolve().parents[1] / "testdata" / "post-classification.json").read_text())["cases"]
+POSITION_IDS = json.loads((Path(__file__).resolve().parents[1] / "testdata" / "position-ids.json").read_text())
 
 
 class Silent:
@@ -48,7 +52,7 @@ OUTCOME = {"answer": {"filled", "none"}, "rejected": {"failed"}, "unknown": {"un
 async def test_post_classification_contract_through_the_gateway(case):
     gw = PolymarketGateway(PolymarketConfig(), Silent())
     gw.clob = FakeClob(case["http"], case["body"])
-    r = await gw.buy_fok("TOK", "CID", to_micro("0.5"), to_micro(10))
+    r = await gw.buy_fok("1001", "CID", to_micro("0.5"), to_micro(10), False)
     assert r.status in OUTCOME[case["expect"]], (case["name"], r)
 
 
@@ -57,6 +61,179 @@ def test_classify_post_rule():
         # the pair the gateway hands to classify_post: (status, parsed body) — a PolyApiException carries resp.json() or the text
         body = c["body"] if isinstance(c["body"], dict) else (c["body"] or "")
         assert classify_post(c["http"], body if c["http"] is not None else None) == c["expect"], c["name"]
+
+
+# ── Polymarket V2 position ids (shared contract with the Node bot)
+@pytest.mark.parametrize("case", POSITION_IDS["ids"], ids=[c["name"] for c in POSITION_IDS["ids"]])
+def test_id_kind(case):
+    assert id_kind(case["id"]) == case["kind"]
+
+
+@pytest.mark.parametrize("case", POSITION_IDS["markets"], ids=[c["name"] for c in POSITION_IDS["markets"]])
+def test_market_protocol(case):
+    r = market_protocol(Market("C", "", False, True, version=case["version"]), case["id"])
+    got = ("v2" if r["v2"] else "ctf") if r["ok"] else "skip"
+    assert got == case["expect"]
+
+
+def test_order_asset_is_position_id_for_v2_token_id_for_ctf_and_never_a_guess():
+    v2, ctf = POSITION_IDS["ids"][0]["id"], POSITION_IDS["ids"][6]["id"]
+    assert order_asset(v2, True) == {"position_id": v2}
+    assert order_asset(ctf, False) == {"token_id": ctf}
+    with pytest.raises(ValueError, match="not a V2 position"):
+        order_asset(ctf, True)
+    with pytest.raises(ValueError, match="not a CTF token"):
+        order_asset(v2, False)
+    combo = POSITION_IDS["ids"][4]["id"]
+    for flag in (True, False, None):
+        with pytest.raises(ValueError, match="combinatorial"):
+            order_asset(combo, flag)
+    # callers from before V2 pass no flag: CTF only
+    assert order_asset(ctf) == {"token_id": ctf}
+    with pytest.raises(ValueError, match="not a CTF token"):
+        order_asset(v2)
+
+
+V2 = "456322662693127080402085893806415780684933579476723864069977356327020658688"
+CTF = "69515744437473089728151261939146426925489297565662421305942992110046228478629"
+
+
+class RoutingClob:
+    """records what the gateway hands py-clob-client-v2"""
+
+    def __init__(self):
+        self.created, self.market, self.balance = [], [], []
+
+    def create_order(self, args):
+        self.created.append(args)
+        return object()
+
+    def create_market_order(self, args, options=None):
+        self.market.append(args)
+        return object()
+
+    def post_order(self, signed, order_type):
+        return {"success": True, "orderID": "0xo", "status": "matched", "makingAmount": "5", "takingAmount": "10"}
+
+    def get_trades(self, params, only_first_page=False):
+        return []
+
+    def update_balance_allowance(self, params):
+        self.balance.append(params)
+        return ""
+
+    def get_balance_allowance(self, params):
+        self.balance.append(params)
+        return {"balance": "1000000"}
+
+
+def routing_gw():
+    g = PolymarketGateway(PolymarketConfig(clobUrl="http://x", signatureType=0), Silent())
+    g.clob = RoutingClob()
+    return g, g.clob
+
+
+async def test_buy_routes_v2_to_position_id_and_ctf_to_token_id():
+    g, clob = routing_gw()
+    assert (await g.buy_fok(V2, "C", to_micro("0.5"), to_micro(10), True)).status == "filled"
+    await g.buy_fok(CTF, "C", to_micro("0.5"), to_micro(10), False)
+    assert (clob.created[0].position_id, clob.created[0].token_id) == (V2, None)
+    assert (clob.created[1].position_id, clob.created[1].token_id) == (None, CTF)
+
+
+async def test_sell_routes_the_same_on_the_fak_market_order():
+    g, clob = routing_gw()
+    await g.sell_fak(V2, "C", to_micro("0.5"), to_micro(10), True)
+    await g.sell_fak(CTF, "C", to_micro("0.5"), to_micro(10), False)
+    assert (clob.market[0].position_id, clob.market[0].token_id) == (V2, None)
+    assert (clob.market[1].position_id, clob.market[1].token_id) == (None, CTF)
+
+
+async def test_an_id_that_does_not_fit_the_protocol_fails_before_anything_is_signed():
+    g, clob = routing_gw()
+    r = await g.buy_fok(CTF, "C", to_micro("0.5"), to_micro(10), True)
+    assert r.status == "failed" and r.reason.startswith("sign_error")
+    assert clob.created == []
+
+
+COMBO = "1628948707922995775031622509772078765406110626872621424817699628095377506304"
+
+
+async def test_a_combo_is_never_signed_whatever_the_flag():
+    g, clob = routing_gw()
+    for flag in (True, False, None):
+        b = await g.buy_fok(COMBO, "C", to_micro("0.5"), to_micro(10), flag)
+        s = await g.sell_fak(COMBO, "C", to_micro("0.5"), to_micro(10), flag)
+        for r in (b, s):
+            assert r.status == "failed" and "combinatorial" in r.reason
+    assert clob.created == [] and clob.market == []
+    with pytest.raises(ValueError, match="combinatorial"):
+        await g.token_balance(COMBO, True)
+    assert clob.balance == []
+
+
+async def test_an_id_not_in_canonical_form_never_reaches_the_sdk_or_a_lookup():
+    """hex, zero-padded, whitespace, signed, too large: refused before anything is signed, read or fetched"""
+    invalid = [c["id"] for c in POSITION_IDS["ids"] if c["kind"] == "invalid"]
+    assert len(invalid) > 10
+    fetched = []
+
+    def handler(request):
+        fetched.append(request.url)
+        return httpx.Response(200, json={})
+
+    g, clob = routing_gw()
+    g._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    for tid in invalid:
+        for flag in (True, False, None):
+            for r in (await g.buy_fok(tid, "C", to_micro("0.5"), to_micro(10), flag), await g.sell_fak(tid, "C", to_micro("0.5"), to_micro(10), flag)):
+                assert r.status == "failed" and "canonical" in r.reason, tid
+            with pytest.raises(ValueError, match="canonical"):
+                await g.token_balance(tid, flag)
+            with pytest.raises(ValueError, match="canonical"):
+                order_asset(tid, flag)
+        with pytest.raises(ValueError, match="canonical"):
+            await g.condition_id_for(tid)
+        with pytest.raises(ValueError, match="canonical"):
+            await g.orderbook(tid)
+    assert clob.created == [] and clob.market == [] and clob.balance == []
+    assert fetched == []
+
+
+async def test_callers_from_before_v2_keep_the_ctf_path_and_cannot_reach_a_v2_position():
+    g, clob = routing_gw()
+    assert (await g.buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))).status == "filled"
+    assert (await g.sell_fak(CTF, "C", to_micro("0.5"), to_micro(10))).status == "filled"
+    assert await g.token_balance(CTF) == 1_000_000
+    assert clob.created[0].token_id == CTF and clob.market[0].token_id == CTF
+    assert [p.asset_type for p in clob.balance] == ["CONDITIONAL", "CONDITIONAL"]
+    assert (await g.buy_fok(V2, "C", to_micro("0.5"), to_micro(10))).status == "failed"
+    assert (await g.sell_fak(V2, "C", to_micro("0.5"), to_micro(10))).status == "failed"
+    with pytest.raises(ValueError, match="not a CTF token"):
+        await g.token_balance(V2)
+    assert len(clob.created) + len(clob.market) + len(clob.balance) == 4
+
+
+async def test_balance_asset_type_conditional_v2_for_v2_conditional_for_ctf():
+    g, clob = routing_gw()
+    assert await g.token_balance(V2, True) == 1_000_000
+    await g.token_balance(CTF, False)
+    assert CONDITIONAL_V2 == "CONDITIONAL-V2"
+    assert [(p.asset_type, p.token_id) for p in clob.balance] == [("CONDITIONAL-V2", V2)] * 2 + [("CONDITIONAL", CTF)] * 2
+
+
+async def test_reads_the_market_version_from_the_clob():
+    def handler(request):
+        return httpx.Response(200, json={"condition_id": "C", "question": "q", "tokens": [], "version": "v2"})
+
+    g = PolymarketGateway(PolymarketConfig(clobUrl="http://clob", signatureType=0), Silent(), http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    assert (await g.market("C", 0)).version == "v2"
+
+
+def test_exchange_v3_approval_by_address_in_any_case():
+    assert exchange_v3_approval({EXCHANGE_V3.lower(): 5}) == "approved"
+    assert exchange_v3_approval({"0xA": 1, EXCHANGE_V3: 0}) == "zero"
+    assert exchange_v3_approval({"0xA": 1}) == "missing"
 
 
 def T(**o):
@@ -111,13 +288,13 @@ async def test_token_balance_failed_refresh_fails_the_read():
         return g
 
     with pytest.raises(RuntimeError, match="refresh failed"):
-        await gw({"error": "internal"}).token_balance("T")
+        await gw({"error": "internal"}).token_balance("1001", False)
     # py-clob-client-v2 raises on HTTP errors: read like the TS client's returned error body, same message
     with pytest.raises(RuntimeError, match="balance refresh failed: internal"):
-        await gw(PolyApiException(httpx.Response(500, content=b'{"error":"internal"}'))).token_balance("T")
+        await gw(PolyApiException(httpx.Response(500, content=b'{"error":"internal"}'))).token_balance("1001", False)
     with pytest.raises(httpx.ConnectError, match="ECONNRESET"):
-        await gw(httpx.ConnectError("ECONNRESET")).token_balance("T")
-    assert await gw("", "19000000").token_balance("T") == 19_000_000
+        await gw(httpx.ConnectError("ECONNRESET")).token_balance("1001", False)
+    assert await gw("", "19000000").token_balance("1001", False) == 19_000_000
 
 
 

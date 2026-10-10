@@ -116,7 +116,7 @@ async def _check(path: str, out: Callable[[str], None] = print) -> int:
     the money. Exit 0 only when all of it is in order."""
     from pmwallets import Client
 
-    from .polymarket import PolymarketGateway
+    from .polymarket import EXCHANGE_V3, PolymarketGateway, exchange_v3_approval
     from .run import _proxy_from_env, funder_mismatch
     from .geo import check_geo, describe_geo
     from .wallets import check_funder
@@ -179,10 +179,17 @@ async def _check(path: str, out: Callable[[str], None] = print) -> int:
             bad("no exchange contract may spend this wallet's USDC yet: approve them before the first trade (see the README)" if sig_type == 0
                 else "no exchange contract may spend this account's USDC: finish setting up trading on polymarket.com (make one trade or deposit there) first")
             problems += 1
-        elif zero:
-            out(f"  ! no approval yet for {', '.join(zero)} — orders routed through it will fail")
         else:
-            ok("exchange approvals in place")
+            # ExchangeV3 trades the Polymarket V2 markets; it gets its own line
+            v3 = exchange_v3_approval(allowances)
+            others = [k for k in zero if k.lower() != EXCHANGE_V3.lower()]
+            if others:
+                out(f"  ! no approval yet for {', '.join(others)} — orders routed through it will fail")
+            if v3 != "approved":
+                out(f"  ! {'no' if v3 == 'zero' else 'Polymarket reports no'} pUSD approval for ExchangeV3 ({EXCHANGE_V3}), which trades Polymarket V2 markets"
+                    f" (every new market from 2026-11-02): BUYs there will be rejected — {'see the README' if sig_type == 0 else 'accept the approval prompt on polymarket.com'}")
+            if not others and v3 == "approved":
+                ok("exchange approvals in place, ExchangeV3 (Polymarket V2 markets) included")
         if usdc > 0:
             ok(f"balance {fmt_usd(usdc)} available to trade")
         else:

@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, Optional, Protocol, TypeVar
 from .config import Config, TargetConfig
 from .filters import book_gate, market_gate, slippage_gate
 from .log import Logger
-from .polymarket import Book, Market, OrderMatch, OrderOutcome, TradeFill
+from .polymarket import Book, Market, OrderMatch, OrderOutcome, TradeFill, id_kind, market_protocol
 from .state import BotState
 from .units import UNIT, clamp_limit, fmt_usd, from_micro, js_num, parse_fill_ts, round_buy_shares, to_micro
 
@@ -43,10 +43,11 @@ class Exchange(Protocol):
     async def condition_id_for(self, token_id: str) -> str: ...
     async def market(self, condition_id: str, max_age_ms: float = 30_000, with_end_date: bool = False) -> Market: ...
     async def orderbook(self, token_id: str) -> Book: ...
-    async def buy_fok(self, token_id: str, condition_id: str, limit: int, shares: int) -> OrderOutcome: ...
-    async def sell_fak(self, token_id: str, condition_id: str, limit: int, shares: int) -> OrderOutcome: ...
+    # `v2`: a Polymarket V2 position (ExchangeV3), else a CTF token — from market_protocol. Omitted = CTF only.
+    async def buy_fok(self, token_id: str, condition_id: str, limit: int, shares: int, v2: Optional[bool] = None) -> OrderOutcome: ...
+    async def sell_fak(self, token_id: str, condition_id: str, limit: int, shares: int, v2: Optional[bool] = None) -> OrderOutcome: ...
     async def fills_of(self, order_id: Optional[str], condition_id: str, since_ms: float, match: Optional[OrderMatch] = None) -> TradeFill: ...
-    async def token_balance(self, token_id: str) -> int: ...
+    async def token_balance(self, token_id: str, v2: Optional[bool] = None) -> int: ...
 
 
 def validate_reconcile(p: dict[str, Any], r: tuple[int, int]) -> None:
@@ -169,6 +170,13 @@ class CopyEngine:
             return self._decide(base, "skipped_not_a_target")
         if fill["role"] not in cfg.copy.roles:
             return self._decide(base, "skipped_role")
+        # a combo (combinatorial V2 position) is a multi-leg parlay traded by RFQ, never on the order book: not copyable
+        kind = id_kind(fill["tokenId"])
+        if kind == "combo":
+            return self._decide(base, "skipped_combo")
+        # an id not in canonical decimal form could be any position once parsed: never look it up or trade it
+        if kind == "invalid":
+            return self._decide(base, "skipped_invalid_token_id")
         # one copy per target transaction: a taker order that walks several makers, or a maker order hit several
         # times in one tx, is still one decision by the trader
         tx_key = f"{target}|{fill['txHash']}|{fill['tokenId']}|{fill['side']}"
@@ -233,6 +241,10 @@ class CopyEngine:
         outcome = next((t for t in market.tokens if t.tokenId == fill["tokenId"]), None)
         if outcome is None:
             return self._decide(base, "skipped_token_not_in_market")
+        # CTF token or V2 position: signed for different exchanges. When the market and the id disagree, do not guess.
+        proto = market_protocol(market, fill["tokenId"])
+        if not proto["ok"]:
+            return self._decide(base, "skipped_market_version", reason=proto["reason"])
         try:
             book = await ex.orderbook(fill["tokenId"])
         except Exception as e:
@@ -263,7 +275,7 @@ class CopyEngine:
         self._commit_order(fill["eventId"], {"key": key, "side": "buy", "orderId": None, **pos, "shares": str(shares), "limit": str(limit),
                                              "reserveUsdc": str(reserve), "sentAt": now, "attempts": 0, "nextAt": now + self._recheck_delay(0)},
                            {**base, "decision": "buy_submitted", "limit": from_micro(limit), "shares": from_micro(shares)})
-        r = await ex.buy_fok(fill["tokenId"], condition_id, limit, shares)
+        r = await ex.buy_fok(fill["tokenId"], condition_id, limit, shares, proto["v2"])
         self._after_order(key, r, base, {"market": market.question, "outcome": outcome.outcome})
 
     def _after_order(self, key: str, r: OrderOutcome, base: dict[str, Any], extra: dict[str, Any]) -> None:
@@ -374,6 +386,9 @@ class CopyEngine:
         mg = market_gate(market, "sell", cfg.copy, self.now())
         if not mg["ok"]:
             return retry("exit_retry_market_paused", reason=mg["reason"])
+        proto = market_protocol(market, token_id)
+        if not proto["ok"]:
+            return retry("exit_retry_market_version", reason=proto["reason"])
         bg = book_gate(book, "sell", cfg.copy)
         if not bg["ok"]:
             return retry("exit_retry_no_bids")
@@ -386,7 +401,7 @@ class CopyEngine:
             return done("dry_run_sell", shares=from_micro(shares), fillPrice=from_micro(bid), proceeds=fmt_usd(usdc), pnl=fmt_usd(usdc - int(held["costUsdc"])))
 
         try:
-            balance = await ex.token_balance(token_id)
+            balance = await ex.token_balance(token_id, proto["v2"])
         except Exception as e:
             return retry("exit_retry_balance_failed", reason=str(e)[:200])
         others = state.shares_held_by_others(target, token_id)
@@ -421,7 +436,7 @@ class CopyEngine:
                                   "shares": str(shares), "limit": str(clamp_limit(bid, book.tickSize)), "reserveUsdc": "0",
                                   "sentAt": now, "attempts": 0, "nextAt": now + self._recheck_delay(0)},
                            {**base, "decision": "sell_submitted", "limit": from_micro(bid), "shares": from_micro(shares)})
-        r = await ex.sell_fak(token_id, held["conditionId"], bid, shares)
+        r = await ex.sell_fak(token_id, held["conditionId"], bid, shares, proto["v2"])
         cost_of_sold = int(held["costUsdc"]) * r.shares // int(held["shares"])
         self._after_order(key, r, base, {"pnl": fmt_usd(r.usdc - r.feeUsdc - cost_of_sold)} if r.status == "filled" else {})
         # done only when nothing is left AND no BUY on this outcome can still turn into shares (a DCA add being

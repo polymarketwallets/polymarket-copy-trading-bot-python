@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -55,6 +56,8 @@ class Market:
     acceptingOrders: Optional[bool] = None
     endDate: Optional[str] = None
     tokens: list[Token] = field(default_factory=list)
+    # the CLOB's `version`: "v1" = a CTF market, "v2" = a Polymarket V2 market; None when the CLOB does not say
+    version: Optional[str] = None
 
 
 @dataclass
@@ -135,6 +138,83 @@ def trade_time_ms(v: Any) -> float:
         return dt.timestamp() * 1000
     except ValueError:
         return 0
+
+
+# Polymarket V2 trades on ExchangeV3; its shares live in PositionManager (ERC-1155), not in Conditional Tokens.
+EXCHANGE_V3 = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+# the CLOB's asset type for V2 positions (the SDK's AssetType has no member for it yet)
+CONDITIONAL_V2 = "CONDITIONAL-V2"
+
+
+def id_kind(token_id: str) -> str:
+    """What an outcome id is by its shape: "ctf", "v2", "combo" or "invalid". A V2 position id is a 256-bit layout:
+      moduleId 8 | baseHash 128 | arity 16 | reserved 64 | resolutionChain 16 | conditionIndex 16 | outcomeIndex 8
+    with moduleId 1 (binary), 2 (neg risk) or 3 (combinatorial) and the reserved bits 0. A CTF token id is a keccak
+    hash: about 1 in 85 of them starts with 1–3 (real ones do), but all 64 reserved bits being zero as well is ~2^-70.
+    Every other canonical id counts as CTF — the CLOB lookups are what prove a CTF token exists.
+
+    Only the canonical decimal form is an id here (no sign, leading zeros, whitespace or hex, below 2^256): the SDK reads
+    any of those as the same number, so `0x01…` or a zero-padded V2 id would pass as "CTF" and be signed as one.
+    Anything else is "invalid" and is never looked up or traded."""
+    if not isinstance(token_id, str) or not re.fullmatch(r"0|[1-9][0-9]*", token_id):
+        return "invalid"
+    i = int(token_id)
+    if i >> 256:
+        return "invalid"
+    module_id = i >> 248
+    if module_id not in (1, 2, 3) or (i >> 40) & 0xFFFF_FFFF_FFFF_FFFF:
+        return "ctf"
+    return "combo" if module_id == 3 else "v2"
+
+
+def market_protocol(market: Market, token_id: str) -> dict[str, Any]:
+    """Which order path an outcome of this market takes: {"ok": True, "v2": bool} or {"ok": False, "reason": str}. The
+    market's own `version` decides; the id's shape must agree with it, or nothing is traded (a wrong guess signs for the
+    wrong exchange). A market the CLOB gives no version keeps the CTF path that every market had before V2, but only for
+    an id that is not V2-shaped."""
+    kind = id_kind(token_id)
+    version = market.version.lower() if market.version is not None else None
+    if kind == "invalid":
+        return {"ok": False, "reason": "not a canonical decimal id"}
+    if kind == "combo":
+        return {"ok": False, "reason": "combinatorial position (RFQ only, not on the order book)"}
+    if version == "v2":
+        return {"ok": True, "v2": True} if kind == "v2" else {"ok": False, "reason": "V2 market, but the id is not a V2 position id"}
+    if version == "v1":
+        return {"ok": True, "v2": False} if kind == "ctf" else {"ok": False, "reason": "CTF market, but the id is a V2 position id"}
+    if version is None:
+        return {"ok": True, "v2": False} if kind == "ctf" else {"ok": False, "reason": "V2 position id, but the CLOB does not say the market is V2"}
+    return {"ok": False, "reason": f"unknown market version {json.dumps(market.version)}"}
+
+
+def _assert_canonical(token_id: str) -> str:
+    """Refuses an id that is not in canonical decimal form (see id_kind), before it reaches a lookup or the SDK."""
+    kind = id_kind(token_id)
+    if kind == "invalid":
+        raise ValueError(f"{json.dumps(str(token_id)[:24])} is not a canonical decimal token id")
+    return kind
+
+
+def _assert_asset(token_id: str, v2: Optional[bool]) -> None:
+    """Refuses an id that does not fit the protocol: a combo never, a V2 position only with `v2` True, a CTF token only
+    with `v2` False. `v2` omitted (callers from before V2) means CTF, so such a caller can never trade a V2 position."""
+    kind = _assert_canonical(token_id)
+    if kind == "combo":
+        raise ValueError(f"{token_id[:16]}… is a combinatorial position (RFQ only, not on the order book)")
+    if (v2 is True) != (kind == "v2"):
+        raise ValueError(f"{token_id[:16]}… is not a {'V2 position' if v2 else 'CTF token'} id")
+
+
+def order_asset(token_id: str, v2: Optional[bool] = None) -> dict[str, str]:
+    """The order's asset: `position_id` signs for ExchangeV3, `token_id` for the CTF exchanges. Raises on a mismatch."""
+    _assert_asset(token_id, v2)
+    return {"position_id": token_id} if v2 else {"token_id": token_id}
+
+
+def exchange_v3_approval(allowances: dict[str, int]) -> str:
+    """The pUSD approval the CLOB reports for ExchangeV3: "approved", "zero", or "missing" (ExchangeV3 not listed)."""
+    hit = next((v for k, v in allowances.items() if k.lower() == EXCHANGE_V3.lower()), None)
+    return "missing" if hit is None else "approved" if hit > 0 else "zero"
 
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -222,6 +302,7 @@ class PolymarketGateway:
         return body
 
     async def condition_id_for(self, token_id: str) -> str:
+        _assert_canonical(token_id)
         hit = self._token_to_condition.get(token_id)
         if hit:
             return hit
@@ -287,6 +368,7 @@ class PolymarketGateway:
             active=b(m.get("active"), True),
             acceptingOrders=None if m.get("accepting_orders") is None else b(m.get("accepting_orders"), True),
             endDate=end if isinstance(end, str) and end else None,
+            version=m["version"] if isinstance(m.get("version"), str) and m["version"] else None,
             tokens=[
                 Token(tokenId=str(t.get("token_id") or ""), outcome=str(t.get("outcome") or ""),
                       winner=t.get("winner") if isinstance(t.get("winner"), bool) else None,
@@ -300,6 +382,7 @@ class PolymarketGateway:
     async def orderbook(self, token_id: str) -> Book:
         """The CLOB returns asks DESCENDING and bids ASCENDING — the best price is LAST. Every caller reads
         levels[0] as the best, so normalise: asks ascending, bids descending."""
+        _assert_canonical(token_id)
         ob = await self._get_json(f"/book?token_id={quote(token_id, safe='')}")
         if not isinstance(ob, dict) or not isinstance(ob.get("bids"), list) or not isinstance(ob.get("asks"), list):
             raise RuntimeError(f"malformed book for {token_id[:16]}…")
@@ -324,9 +407,10 @@ class PolymarketGateway:
     def _failed(reason: str) -> OrderOutcome:
         return OrderOutcome(orderId="", status="failed", reason=reason)
 
-    async def buy_fok(self, token_id: str, condition_id: str, limit: int, shares: int) -> OrderOutcome:
+    async def buy_fok(self, token_id: str, condition_id: str, limit: int, shares: int, v2: Optional[bool] = None) -> OrderOutcome:
         """BUY exactly `shares` at `limit` or better, or nothing (FOK). Share-denominated create_order + post_order,
-        NOT a USDC-budget market order: that can overfill when the book improves between our read and the match."""
+        NOT a USDC-budget market order: that can overfill when the book improves between our read and the match.
+        `v2`: a Polymarket V2 position (see market_protocol) — signed for ExchangeV3."""
         clob = self._require_clob()
         price = clamp_limit(limit, self._tick_sizes.get(token_id))
         size = round_buy_shares(shares, price)
@@ -336,12 +420,12 @@ class PolymarketGateway:
         from py_clob_client_v2 import OrderArgs, OrderType
 
         try:
-            signed = await asyncio.to_thread(clob.create_order, OrderArgs(token_id=token_id, price=from_micro(price), size=from_micro(size), side="BUY"))
+            signed = await asyncio.to_thread(clob.create_order, OrderArgs(**order_asset(token_id, v2), price=from_micro(price), size=from_micro(size), side="BUY"))
         except Exception as e:
             return self._failed(f"sign_error: {e}"[:300])  # nothing left this machine
         return await self._post(clob, signed, OrderType.FOK, "buy", condition_id, since, size, price)
 
-    async def sell_fak(self, token_id: str, condition_id: str, limit: int, shares: int) -> OrderOutcome:
+    async def sell_fak(self, token_id: str, condition_id: str, limit: int, shares: int, v2: Optional[bool] = None) -> OrderOutcome:
         """SELL up to `shares`, taking whatever crosses at `limit` or better, cancelling the rest (FAK)."""
         clob = self._require_clob()
         price = clamp_limit(limit, self._tick_sizes.get(token_id))
@@ -352,7 +436,7 @@ class PolymarketGateway:
         from py_clob_client_v2 import MarketOrderArgs, OrderType
 
         try:
-            args = MarketOrderArgs(token_id=token_id, amount=from_micro(size), side="SELL", price=from_micro(price), order_type=OrderType.FAK)
+            args = MarketOrderArgs(**order_asset(token_id, v2), amount=from_micro(size), side="SELL", price=from_micro(price), order_type=OrderType.FAK)
             signed = await asyncio.to_thread(clob.create_market_order, args, None)
         except Exception as e:
             return self._failed(f"sign_error: {e}"[:300])
@@ -434,11 +518,13 @@ class PolymarketGateway:
                 return body
             return {"error": body if isinstance(body, str) and body else f"HTTP {e.status_code}"}
 
-    async def token_balance(self, token_id: str) -> int:
+    async def token_balance(self, token_id: str, v2: Optional[bool] = None) -> int:
+        """Outcome-token balance of the trading account (1e-6 shares). V2 positions are their own asset type."""
         from py_clob_client_v2 import AssetType, BalanceAllowanceParams
 
         clob = self._require_clob()
-        params = BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL, token_id=token_id)
+        _assert_asset(token_id, v2)
+        params = BalanceAllowanceParams(asset_type=CONDITIONAL_V2 if v2 else AssetType.CONDITIONAL, token_id=token_id)
         # The CLOB caches balances server-side: make it re-read the chain first. If that fails, the reading would be the
         # same possibly-stale cache — fail the read instead of letting it count as a fresh one.
         upd = await self._read(clob.update_balance_allowance, params)
