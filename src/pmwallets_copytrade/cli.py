@@ -9,13 +9,13 @@ import shutil
 import sys
 import traceback
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from . import __version__
 from .config import check_trading_config, load_config
 from .diagnose import diagnose
 from .files import RotatingFile
-from .secrets import add_config_secrets, add_raw_config_secrets, redact_text
+from .secrets import add_config_secrets, add_raw_config_secrets, redact, redact_text
 from .log import ConsoleLogger, TeeLogger
 from .run import run
 from .state import BotState, InstanceLock
@@ -33,8 +33,23 @@ HELP = """pmwallets-copytrade — copy the Polymarket wallets you follow on PMWa
       write pmw-diagnose-<time>.json.gz for support@pmwallets.com: logs, decisions, state and `check`, no keys
   pmwallets-copytrade --version
 
+For AI agents and scripts (JSON out; the config's mode decides: dry-run simulates, live trades):
+  pmwallets-copytrade market <tokenId>                       market, outcomes and order book of a token
+  pmwallets-copytrade balance | positions | trades [--limit 50]   the Polymarket account
+  pmwallets-copytrade order buy <tokenId> (--usdc <max> | --shares <n>) [--max-price <p>] [--key <id>]
+  pmwallets-copytrade order sell <tokenId> (--shares <n> | --all) [--min-price <p>] [--key <id>]
+      --key: an idempotency key (e.g. the fill's eventId) — the same key never sends a second order
+  pmwallets-copytrade mcp [--config config.yaml]             the same as MCP tools, for agent apps
+
 Starts in dry-run: nothing is traded until you set `mode: live`.
 Docs: https://pmwallets.com/copy-trading"""
+
+
+def _positional(argv: list[str], i: int, name: str) -> str:
+    v = argv[i] if i < len(argv) else None
+    if not v or v.startswith("--"):
+        raise RuntimeError(f"{name} is required")
+    return v
 
 
 def _arg(argv: list[str], name: str, fallback: str) -> str:
@@ -239,6 +254,49 @@ def _example() -> Path:
     raise FileNotFoundError("config.example.yaml is missing from the installation")
 
 
+def _agent_command(cmd: str, argv: list[str]) -> None:
+    """market / balance / positions / trades / order: the answer as JSON on stdout"""
+    from .agent import OrderRequest, js_json, positions, trades
+    from .agent_cli import account_address, balance_of, flag_value, js_number, market_info, order, reject_unknown_flags
+
+    def arg(name: str, fallback: str) -> str:
+        return _arg(argv, name, fallback) or fallback  # an empty value is the fallback, as in the Node bot
+
+    # strict: a --config with no value must not fall back to config.yaml — that may be another account, or live
+    path = flag_value(argv, "--config")
+    cfg = load_config("config.yaml" if path is None else path)
+
+    def out(v: Any) -> None:
+        # redact the value, then serialize: escaping could hide a secret from a match on the serialized text
+        print(js_json(redact(v), 2))
+
+    if cmd == "market":
+        return out(asyncio.run(market_info(cfg, _positional(argv, 1, "tokenId"))))
+    if cmd == "balance":
+        return out(asyncio.run(balance_of(cfg)))
+    if cmd == "positions":
+        return out(asyncio.run(positions(account_address(cfg))))
+    if cmd == "trades":
+        return out(asyncio.run(trades(account_address(cfg), js_number(arg("--limit", "50")))))
+    reject_unknown_flags(argv[1:], ["--usdc", "--shares", "--all", "--max-price", "--min-price", "--key", "--config"])
+    side = argv[1] if len(argv) > 1 else None
+    if side not in ("buy", "sell"):
+        raise RuntimeError("order buy|sell <tokenId> …")
+
+    def n(name: str) -> Optional[float]:
+        v = flag_value(argv, name)
+        return None if v is None else js_number(v)
+
+    result = asyncio.run(order(cfg, OrderRequest(
+        side=side, token_id=_positional(argv, 2, "tokenId"), usdc=n("--usdc"), shares=n("--shares"), all=True if "--all" in argv else None,
+        max_price=n("--max-price"), min_price=n("--min-price"), key=flag_value(argv, "--key"),
+    )))
+    out(result)
+    # a script must be able to tell "it traded" from "it did not" without parsing: 0 filled / dry_run, 2 otherwise, 3 maybe
+    status = result.get("status")
+    sys.exit(0 if status in ("filled", "dry_run") else 3 if status == "unknown" or result.get("verify") else 2)
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     _guard_console(argv)
@@ -317,6 +375,17 @@ def main(argv: list[str] | None = None) -> None:
                 print("reconciled")
             finally:
                 lock.release()
+            return
+        if cmd == "mcp":
+            from .agent_cli import serve_agent_mcp
+
+            from .agent_cli import flag_value
+
+            path = flag_value(argv, "--config")
+            asyncio.run(serve_agent_mcp("config.yaml" if path is None else path))
+            return
+        if cmd in ("market", "balance", "positions", "trades", "order"):
+            _agent_command(cmd, argv)
             return
     except SystemExit:
         raise

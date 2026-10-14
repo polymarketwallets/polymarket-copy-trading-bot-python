@@ -25,3 +25,13 @@ def test_everything_printed_is_redacted_library_logging_and_tracebacks_included(
     assert "printed <redacted>" in r.stdout
     assert "request error body=<redacted>" in r.stderr
     assert "RuntimeError: boom <redacted>" in r.stderr
+
+
+def test_the_agent_commands_refuse_a_config_flag_without_a_value(tmp_path):
+    # a --config with no value must never fall back to ./config.yaml: that may be another account, or a live one
+    (tmp_path / "config.yaml").write_text("mode: live\npmwallets:\n  apiKey: pmw_abc_def\n")
+    for args in (["balance", "--config"], ["market", "1001", "--config", "--x"], ["order", "buy", "1001", "--usdc", "5", "--config", "--all"],
+                 ["mcp", "--config"]):
+        r = subprocess.run([sys.executable, "-m", "pmwallets_copytrade.cli", *args], capture_output=True, text=True, cwd=tmp_path, stdin=subprocess.DEVNULL)
+        assert r.returncode == 1, args
+        assert "error: --config needs a value" in r.stderr, (args, r.stderr)
