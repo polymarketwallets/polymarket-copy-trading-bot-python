@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pmwallets-copytrade"
-version = "0.4.1"
+version = "0.4.2"
 description = "Ready-to-run Polymarket copy-trading bot: follows the wallets you subscribe to on PMWallets and mirrors their trades on the Polymarket CLOB, with dry-run, risk caps and exactly-once fill handling — plus order / positions / balance commands and an MCP server so AI agents can trade."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 keywords = ["polymarket", "copy-trading", "copytrade", "trading-bot", "prediction-markets", "pmwallets", "mcp", "ai-agent"]
-dependencies = ["pmwallets>=0.6.2", "py-clob-client-v2>=1.2.0", "pyyaml>=6", "httpx>=0.27", "eth-utils>=4", "eth-abi>=5"]
+dependencies = ["pmwallets>=0.7.0", "py-clob-client-v2>=1.2.0", "pyyaml>=6", "httpx>=0.27", "eth-utils>=4", "eth-abi>=5"]
 
 [project.scripts]
 pmwallets-copytrade = "pmwallets_copytrade.cli:main"
