@@ -620,21 +620,21 @@ wheels = [
 
 [[package]]
 name = "pmwallets"
-version = "0.7.0"
+version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "websockets", version = "17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ea/4e/2ba3d21c65e18ce987dfa0e7f0240b59877fd663bd51bcef80959412616c/pmwallets-0.7.0.tar.gz", hash = "sha256:fea64b61efb89f9813c00e703bc15b42f5fe940914a7e11c54dcc787a8fb8689", size = 100027, upload-time = "2026-11-05T11:35:58.542Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7c/33/b35a65a2f5ba9f41841b6fa04c9f63e67d41a526129e34d74923c6f8f211/pmwallets-0.8.0.tar.gz", hash = "sha256:a5f5ca7116a66de3985aaf5791eba44b054bd0705bbaf35718de0c5a9d4e5a34", size = 101131, upload-time = "2026-11-05T15:52:55.949Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f9/cc/60701455bae02a83b4f615c49b4d937163a7568f9e9215617f9f1118b50d/pmwallets-0.7.0-py3-none-any.whl", hash = "sha256:15f6aa3c74cb0435b8f248b879cd3d82ccea1a1e7fa80ab4c704594f68e0c154", size = 47472, upload-time = "2026-11-05T11:35:57.317Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/8a/a1acad951d1f8eccd84106a4474f98f97b39e5a75e14ed34f70e1d12899a/pmwallets-0.8.0-py3-none-any.whl", hash = "sha256:967239b9503bc36c3463344d30f92169ae443de840a427278089811989568580", size = 48199, upload-time = "2026-11-05T15:52:54.544Z" },
 ]
 
 [[package]]
 name = "pmwallets-copytrade"
-version = "0.4.2"
+version = "0.8.0"
 source = { editable = "." }
 dependencies = [
     { name = "eth-abi" },
@@ -656,7 +656,7 @@ requires-dist = [
     { name = "eth-abi", specifier = ">=5" },
     { name = "eth-utils", specifier = ">=4" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "pmwallets", specifier = ">=0.7.0" },
+    { name = "pmwallets", specifier = ">=0.8.0" },
     { name = "py-clob-client-v2", specifier = ">=1.2.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
