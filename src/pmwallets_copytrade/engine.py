@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional, Protocol, TypeVar
 
 from .config import Config, TargetConfig
+from dataclasses import replace
 from .filters import book_gate, market_gate, slippage_gate
 from .log import Logger
 from .polymarket import Book, Market, OrderMatch, OrderOutcome, TradeFill, id_kind, market_protocol
@@ -82,6 +83,17 @@ def _js_round(x: float) -> int:
     return math.floor(x + 0.5)
 
 
+# A position opened from a signal is booked under that signal: its fading is the only one that may sell it, and the
+# signals together have one budget, apart from the traders followed.
+SIGNAL_PREFIX = "signal:"
+# the API rounds avgPrice to two decimals: the true entry may be this much lower, and slippage is measured from there
+AVG_PRICE_ROUNDING = 0.005
+
+
+def signal_target(signal_id: str) -> str:
+    return f"{SIGNAL_PREFIX}{signal_id}"
+
+
 class CopyEngine:
     def __init__(
         self,
@@ -125,6 +137,69 @@ class CopyEngine:
                 self.state.save()
 
         await self._serial(run)
+
+    async def on_signal(self, s: dict[str, Any]) -> None:
+        """One signal, at most once. Never raises: the poller must go on to the next."""
+
+        async def run() -> None:
+            try:
+                await self._handle_signal(s)
+            except Exception as e:
+                event_id = f"signal:{s.get('id')}"
+                self.log.error("signal handling failed", {"eventId": event_id, "error": str(e)})
+                self.state.mark_processed(event_id)
+                self.state.log_decision({"eventId": event_id, "decision": "error", "reason": str(e)})
+                self.state.save()
+
+        await self._serial(run)
+
+    def held_signals(self) -> list[str]:
+        """the signals behind open positions and unconfirmed BUYs: their fading still has to be seen"""
+        targets = [p["target"] for p in self.state.open_outcomes() if p["target"].startswith(SIGNAL_PREFIX)]
+        return list(dict.fromkeys(t[len(SIGNAL_PREFIX):] for t in targets))
+
+    async def _handle_signal(self, s: dict[str, Any]) -> None:
+        state, sc = self.state, self.cfg.signals
+        token_id = str(s.get("tokenId") or "")
+        target = signal_target(s["id"])
+        # a BUY still being confirmed may turn into a position: queue the exit anyway, it waits for the BUY
+        if sc.exitOnFading and s["state"] == "fading" and (state.position(target, token_id) or self._pending_buy(target, token_id)):
+            exit_id = f"signal-exit:{s['id']}"
+            if state.is_processed(exit_id):
+                return
+            now = self.now()
+            state.add_pending_exit({"eventId": exit_id, "target": target, "tokenId": token_id, "firstAt": now, "attempts": 0, "nextAt": now})
+            self._decide({"eventId": exit_id, "target": target, "side": "SELL", "tokenId": token_id}, "exit_queued")
+            exit_ = next(e for e in state.pending_exits() if e["target"] == target and e["tokenId"] == token_id)
+            return await self._attempt_exit(exit_)
+        event_id = f"signal:{s['id']}"
+        if state.is_processed(event_id):
+            return
+        base = {"eventId": event_id, "target": target, "side": "BUY", "role": "signal", "tokenId": token_id, "price": s["avgPrice"],
+                "usdc": s["usd"], "wallets": s["wallets"], "source": "signal"}
+        kind = id_kind(token_id)
+        if kind == "combo":
+            return self._decide(base, "skipped_combo")
+        if kind == "invalid":
+            return self._decide(base, "skipped_invalid_token_id")
+        if s["state"] == "fading":
+            return self._decide(base, "skipped_signal_fading")
+        if s["wallets"] < sc.minWallets:
+            return self._decide(base, "skipped_signal_wallets")
+        if s["usd"] < sc.minTotalUsdc:
+            return self._decide(base, "skipped_signal_total")
+        if sc.categories and (s.get("category") or "") not in sc.categories:
+            return self._decide(base, "skipped_signal_category")
+        fired = datetime.fromisoformat(s["firedAt"].replace("Z", "+00:00")).timestamp() * 1000
+        age = self.now() - fired
+        if not age <= sc.maxAgeSec * 1000:
+            return self._decide(base, "skipped_stale", ageSec=_js_round(age / 1000))
+        # one BUY per outcome across all signals: each signal is its own target, so the per-target count cannot see this
+        if any(p["target"].startswith(SIGNAL_PREFIX) and p["tokenId"] == token_id for p in state.open_outcomes()):
+            return self._decide(base, "skipped_max_buys_per_outcome")
+        fill = {"eventId": event_id, "tokenId": token_id, "price": f"{max(0.0, s['avgPrice'] - AVG_PRICE_ROUNDING):.6f}"}
+        await self._buy(fill, base, target, TargetConfig(target, orderSizeUsdc=sc.orderSizeUsdc, maxBuysPerOutcome=1),
+                        signal={"maxSlippage": sc.maxSlippage, "maxOpenPerTarget": sc.maxOpenPositions})
 
     # ── bookkeeping
     def _decide(self, base: dict[str, Any], decision: str, **extra: Any) -> None:
@@ -203,9 +278,11 @@ class CopyEngine:
         exit_ = next(e for e in state.pending_exits() if e["target"] == target and e["tokenId"] == fill["tokenId"])
         await self._attempt_exit(exit_)
 
-    async def _buy(self, fill: dict[str, Any], base: dict[str, Any], target: str, tcfg: Optional[TargetConfig]) -> None:
+    async def _buy(self, fill: dict[str, Any], base: dict[str, Any], target: str, tcfg: Optional[TargetConfig],
+                   signal: Optional[dict[str, Any]] = None) -> None:
+        """`signal`: this BUY comes from a signal, which has its own slippage and position limits and no target trade size"""
         cfg, state, ex = self.cfg, self.state, self.exchange
-        if from_micro(int(fill["usdc"])) < cfg.copy.minTargetNotionalUsdc:
+        if not signal and from_micro(int(fill["usdc"])) < cfg.copy.minTargetNotionalUsdc:
             return self._decide(base, "skipped_small_target_trade")
 
         held = state.position(target, fill["tokenId"])
@@ -221,7 +298,9 @@ class CopyEngine:
         # inside the limits the user set
         if not held:
             open_ = state.open_outcomes()
-            if len([p for p in open_ if p["target"] == target]) >= cfg.copy.maxOpenPositionsPerTarget:
+            per_target = signal["maxOpenPerTarget"] if signal else cfg.copy.maxOpenPositionsPerTarget
+            mine = [p for p in open_ if (p["target"].startswith(SIGNAL_PREFIX) if signal else p["target"] == target)]
+            if len(mine) >= per_target:
                 return self._decide(base, "skipped_target_position_cap")
             if len(open_) >= cfg.copy.maxOpenPositions:
                 return self._decide(base, "skipped_position_cap")
@@ -253,7 +332,7 @@ class CopyEngine:
         if not bg["ok"]:
             return self._decide(base, "skipped_book", reason=bg["reason"])
         ask = book.asks[0].price
-        sg = slippage_gate(ask, to_micro(fill["price"]), cfg.copy)
+        sg = slippage_gate(ask, to_micro(fill["price"]), replace(cfg.copy, maxSlippage=signal["maxSlippage"]) if signal else cfg.copy)
         if not sg["ok"]:
             return self._decide(base, "skipped_slippage", reason=sg["reason"])
 

@@ -13,6 +13,7 @@ from pmwallets import AsyncClient, FileStateStore, FillStream, PmwError
 
 from .config import Config, TargetConfig
 from .engine import CopyEngine
+from .signals import poll_signals
 from .log import Logger
 from .polymarket import PolymarketGateway
 from .state import BotState, InstanceLock
@@ -172,6 +173,10 @@ async def _run_locked(cfg: Config, log: Logger, client: AsyncClient, exchange: P
                 log.error("periodic job failed", {"error": str(err)})
 
     tasks = [asyncio.create_task(every(600, engine.sweep_settled)), asyncio.create_task(every(15, engine.tick))]
+
+    if cfg.signals.enabled:
+        log.info("acting on signals", {"source": cfg.signals.source, "orderSizeUsdc": cfg.signals.orderSizeUsdc, "minWallets": cfg.signals.minWallets})
+        tasks.append(asyncio.create_task(poll_signals(client, engine, cfg.signals, log)))
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):  # Windows

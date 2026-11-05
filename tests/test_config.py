@@ -116,7 +116,7 @@ def test_shared_config_contract():
         return v
 
     got = clean({"mode": c.mode, "pmwallets": {"takeover": c.pmwallets.takeover}, "polymarket": asdict(c.polymarket), "targets": [asdict(t) for t in c.targets],
-                 "copy": asdict(c.copy), "risk": asdict(c.risk), "dataDir": c.dataDir})
+                 "copy": asdict(c.copy), "signals": asdict(c.signals), "risk": asdict(c.risk), "dataDir": c.dataDir})
     assert got == expected
     # counts come back as ints, not "2" or 2.0
     assert type(c.polymarket.signatureType) is int and type(c.targets[1].maxBuysPerOutcome) is int

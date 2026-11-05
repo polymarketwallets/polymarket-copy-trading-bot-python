@@ -42,6 +42,23 @@ class RiskConfig:
 
 
 @dataclass
+class SignalsConfig:
+    """Buying on PMWallets smart-money signals (Pro and Max plans). Off unless enabled; every risk limit still applies."""
+
+    enabled: Any = False
+    source: str = "official"  # official = the PMWallets list; mine = what your own rule fired
+    pollSec: float = 5
+    orderSizeUsdc: float = 10
+    minWallets: int = 3
+    minTotalUsdc: float = 5000
+    maxAgeSec: float = 120  # a signal's time is rounded down to the minute
+    maxSlippage: float = 0.05  # above the wallets' average entry
+    maxOpenPositions: int = 5
+    categories: Any = field(default_factory=list)  # empty = all
+    exitOnFading: Any = False  # sell when the wallets have sold half of what they bought
+
+
+@dataclass
 class PolymarketConfig:
     clobUrl: str = "https://clob.polymarket.com"
     privateKey: Optional[str] = None
@@ -71,6 +88,7 @@ class Config:
     targets: list[TargetConfig]  # empty = every entity the account subscribes to
     copy: CopyConfig
     risk: RiskConfig
+    signals: SignalsConfig = field(default_factory=SignalsConfig)
     dataDir: str = "./pmw-data"
 
 
@@ -147,6 +165,15 @@ def _merge(cls: Any, raw: Any, **base: Any) -> Any:
     return obj
 
 
+def _bool(v: Any, path: str) -> bool:
+    """the loader keeps every scalar a string, so `true` arrives as 'true'"""
+    if v is True or v == "true":
+        return True
+    if v is False or v == "false":
+        return False
+    raise ValueError(f"{path} must be true or false")
+
+
 def _list_of(v: Any, path: str) -> list[Any]:
     """A list option. Missing → empty list. Present but empty (`targets:` with nothing under it) is refused: an empty
     `targets` means "copy every subscription", which is not something to arrive at by accident."""
@@ -159,11 +186,12 @@ def _list_of(v: Any, path: str) -> list[Any]:
 
 # every key the config may contain — anything else is a typo, and a typo must not silently become a default
 ALLOWED = {
-    "top": ["mode", "pmwallets", "polymarket", "targets", "copy", "risk", "dataDir"],
+    "top": ["mode", "pmwallets", "polymarket", "targets", "copy", "risk", "signals", "dataDir"],
     "pmwallets": ["apiKey", "baseUrl", "takeover"],
     "polymarket": ["clobUrl", "privateKey", "signatureType", "funderAddress", "apiKey", "apiSecret", "apiPassphrase"],
     "copy": [f.name for f in fields(CopyConfig)],
     "risk": [f.name for f in fields(RiskConfig)],
+    "signals": [f.name for f in fields(SignalsConfig)],
     "target": ["entity", "orderSizeUsdc", "maxBuysPerOutcome"],
 }
 
@@ -195,6 +223,7 @@ def build_config(raw: Any) -> Config:
     pmw = _section(raw.get("pmwallets"), "pmwallets", ALLOWED["pmwallets"])
     poly_raw = _section(raw.get("polymarket"), "polymarket", ALLOWED["polymarket"])
     risk_raw = _section(raw.get("risk"), "risk", ALLOWED["risk"])
+    signals_raw = _section(raw.get("signals"), "signals", ALLOWED["signals"])
     targets_raw = _list_of(raw.get("targets"), "targets")
     targets: list[TargetConfig] = []
     for i, t in enumerate(targets_raw):
@@ -219,6 +248,7 @@ def build_config(raw: Any) -> Config:
         targets=targets,
         copy=_merge(CopyConfig, copy_raw),
         risk=_merge(RiskConfig, risk_raw),
+        signals=_merge(SignalsConfig, signals_raw),
         dataDir=raw["dataDir"] if raw.get("dataDir") is not None else "./pmw-data",
     )
     if not isinstance(c.dataDir, str) or not c.dataDir.strip():
@@ -259,6 +289,23 @@ def build_config(raw: Any) -> Config:
         raise ValueError("copy.roles must be a non-empty list of taker / maker")
     if cp.sellMode not in ("all", "none"):
         raise ValueError("copy.sellMode must be all or none")
+
+    sg = c.signals
+    sg.enabled = _bool(sg.enabled, "signals.enabled")
+    sg.exitOnFading = _bool(sg.exitOnFading, "signals.exitOnFading")
+    if sg.source not in ("official", "mine"):
+        raise ValueError("signals.source must be official or mine")
+    sg.pollSec = _num(sg.pollSec, "signals.pollSec", 3, 3600)
+    sg.orderSizeUsdc = _num(sg.orderSizeUsdc, "signals.orderSizeUsdc", 1, 1_000_000)
+    sg.minWallets = _int(sg.minWallets, "signals.minWallets", 2, 1000)
+    sg.minTotalUsdc = _num(sg.minTotalUsdc, "signals.minTotalUsdc", 0, 1_000_000_000)
+    sg.maxAgeSec = _num(sg.maxAgeSec, "signals.maxAgeSec", 60, 86_400)
+    sg.maxSlippage = _num(sg.maxSlippage, "signals.maxSlippage", 0, 1)
+    sg.maxOpenPositions = _int(sg.maxOpenPositions, "signals.maxOpenPositions", 1, 100_000)
+    cats = _list_of(sg.categories, "signals.categories")
+    if any(not isinstance(x, str) or not x.strip() for x in cats):
+        raise ValueError("signals.categories must be a list of category names")
+    sg.categories = [x.strip() for x in cats]
 
     pm = c.polymarket
     if _present(pm.signatureType) is not None:

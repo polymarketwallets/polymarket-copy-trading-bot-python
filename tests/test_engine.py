@@ -8,8 +8,9 @@ import pytest
 
 from pmwallets import FillMeta
 from pmwallets_copytrade.config import TargetConfig, build_config
-from pmwallets_copytrade.engine import CopyEngine
+from pmwallets_copytrade.engine import CopyEngine, signal_target
 from pmwallets_copytrade.polymarket import Book, Level, Market, OrderOutcome, Token, TradeFill
+from pmwallets_copytrade.signals import poll_signals, read_signals
 from pmwallets_copytrade.state import BotState, InstanceLock
 from pmwallets_copytrade.units import to_micro
 
@@ -743,3 +744,168 @@ async def test_exit_whose_market_no_longer_fits_its_id_is_retried_not_guessed(tm
     h.clock["t"] += 1_000
     await h.engine.tick()
     assert len(h.ex.sells) == 1
+
+
+def sig(**o):
+    return {"id": f"s{next(_sig)}", "tokenId": "1001", "state": "forming", "firedAt": _fired(), "wallets": 4, "usd": 9000, "avgPrice": 0.5, "category": "sports", **o}
+
+
+_sig = itertools.count(1)
+
+
+def _fired(ago_ms=30_000):
+    return datetime.fromtimestamp((NOW - ago_ms) / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def on(**o):
+    return {"signals": {"enabled": True, **o}}
+
+
+async def test_signal_buys_once_in_dry_run_under_its_own_target(tmp_path):
+    h = H(tmp_path, on(orderSizeUsdc=20))
+    s = sig()
+    await h.engine.on_signal(s)
+    await h.engine.on_signal(s)
+    assert h.kinds().count("dry_run_buy") == 1
+    assert h.state.position(signal_target(s["id"]), "1001")
+    assert h.ex.buys == []
+
+
+async def test_signal_sends_a_real_order_in_live_mode(tmp_path):
+    h = H(tmp_path, {**on(), "mode": "live", "polymarket": {"privateKey": "0x" + "ab" * 32, "signatureType": 0}})
+    await h.engine.on_signal(sig())
+    assert len(h.ex.buys) == 1 and h.last()["decision"] == "bought"
+
+
+async def test_second_signal_on_a_held_outcome_buys_nothing(tmp_path):
+    h = H(tmp_path, on())
+    await h.engine.on_signal(sig())
+    await h.engine.on_signal(sig())
+    assert h.last()["decision"] == "skipped_max_buys_per_outcome"
+
+
+@pytest.mark.parametrize("o,want", [
+    ({"wallets": 2}, "skipped_signal_wallets"), ({"usd": 100}, "skipped_signal_total"), ({"state": "fading"}, "skipped_signal_fading"),
+    ({"firedAt": _fired(600_000)}, "skipped_stale"), ({"tokenId": None}, "skipped_invalid_token_id"),
+])
+async def test_signal_filters(tmp_path, o, want):
+    h = H(tmp_path, on())
+    await h.engine.on_signal(sig(**o))
+    assert h.last()["decision"] == want
+    assert h.state.open_outcomes() == []
+
+
+async def test_signal_categories(tmp_path):
+    h = H(tmp_path, on(categories=["crypto"]))
+    await h.engine.on_signal(sig())
+    assert h.last()["decision"] == "skipped_signal_category"
+
+
+async def test_signal_keeps_the_daily_cap_and_the_price_band(tmp_path):
+    h = H(tmp_path, {**on(orderSizeUsdc=50), "risk": {"maxDailySpendUsdc": 20}})
+    await h.engine.on_signal(sig())
+    assert h.last()["decision"] == "skipped_daily_spend_cap"
+    (tmp_path / "b").mkdir()
+    h2 = H(tmp_path / "b", {**on(maxSlippage=1), "copy": {"maxPrice": 0.4}})
+    await h2.engine.on_signal(sig())
+    assert h2.last()["decision"] == "skipped_book"
+
+
+async def test_signal_own_slippage_and_position_cap(tmp_path):
+    h = H(tmp_path, on(maxSlippage=0.01))   # asks 0.51: within 0.01 of 0.50, not of the 0.495 it may have been rounded from
+    await h.engine.on_signal(sig())
+    assert h.last()["decision"] == "skipped_slippage"
+    (tmp_path / "b").mkdir()
+    h2 = H(tmp_path / "b", on(maxOpenPositions=1))
+    await h2.engine.on_signal(sig())
+    await h2.engine.on_signal(sig(tokenId="1002"))
+    assert h2.last()["decision"] == "skipped_target_position_cap"
+
+
+async def test_signal_holds_through_fading_unless_asked_to_leave(tmp_path):
+    h = H(tmp_path, on())
+    s = sig()
+    await h.engine.on_signal(s)
+    await h.engine.on_signal({**s, "state": "fading"})
+    assert h.state.pending_exits() == []
+    (tmp_path / "b").mkdir()
+    o = H(tmp_path / "b", on(exitOnFading=True))
+    await o.engine.on_signal(s)
+    await o.engine.on_signal({**s, "state": "fading"})
+    await o.engine.on_signal({**s, "state": "fading"})
+    assert o.kinds().count("exit_queued") == 1
+
+
+async def test_another_signals_fading_never_sells_this_one(tmp_path):
+    h = H(tmp_path, on(exitOnFading=True))
+    old = sig(firedAt=_fired(3_600_000))
+    await h.engine.on_signal(old)
+    fresh = sig()
+    await h.engine.on_signal(fresh)
+    await h.engine.on_signal({**old, "state": "fading"})
+    assert h.state.pending_exits() == []
+    assert h.state.position(signal_target(fresh["id"]), "1001")
+
+
+async def test_fading_on_an_unconfirmed_buy_queues_the_exit_across_a_restart(tmp_path):
+    h = H(tmp_path, {**on(exitOnFading=True), "mode": "live", "polymarket": {"privateKey": "0x" + "ab" * 32, "signatureType": 0}})
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "unknown", reason="no answer")
+    s = sig()
+    await h.engine.on_signal(s)
+    assert not h.state.position(signal_target(s["id"]), "1001")
+    assert h.last()["decision"] == "buy_unconfirmed"
+    await h.engine.on_signal({**s, "state": "fading"})
+    assert [e["target"] for e in BotState(h.dir, h.cfg.mode).pending_exits()] == [signal_target(s["id"])]
+
+
+class _Reader:
+    def __init__(self, held=None):
+        self.asked, self.held = [], held
+
+    async def signals(self, **q):
+        self.asked.append(q)
+        return {"entries": [self.held] if q.get("ids") and self.held else []}
+
+
+async def test_a_held_signal_pushed_off_the_list_is_still_read(tmp_path):
+    h = H(tmp_path, on(exitOnFading=True))
+    s = sig()
+    await h.engine.on_signal(s)
+    assert h.engine.held_signals() == [s["id"]]
+    r = _Reader({**s, "state": "fading"})
+    await read_signals(r, h.engine, h.cfg.signals)
+    assert r.asked[1]["ids"] == s["id"]
+    assert "exit_queued" in h.kinds()
+    assert not h.state.position(signal_target(s["id"]), "1001")  # dry-run: the exit ran at once
+
+
+async def test_without_exit_on_fading_nothing_held_is_read(tmp_path):
+    h = H(tmp_path, on())
+    await h.engine.on_signal(sig())
+    r = _Reader()
+    await read_signals(r, h.engine, h.cfg.signals)
+    assert len(r.asked) == 1
+
+
+async def test_the_polling_loop_really_reads_and_acts(tmp_path):
+    h = H(tmp_path, on(exitOnFading=True))
+    s = sig()
+    await h.engine.on_signal(s)
+    r = _Reader({**s, "state": "fading"})
+    h.cfg.signals.pollSec = 0.001
+    task = asyncio.create_task(poll_signals(r, h.engine, h.cfg.signals, Silent()))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    assert r.asked and "exit_queued" in h.kinds()
+
+
+async def test_the_polling_loop_stops_on_a_plan_without_signals(tmp_path):
+    from pmwallets import PmwError
+    h = H(tmp_path, on())
+
+    class Refused:
+        async def signals(self, **q):
+            raise PmwError(403, {"error": "plan_required"})
+
+    h.cfg.signals.pollSec = 0.001
+    await asyncio.wait_for(poll_signals(Refused(), h.engine, h.cfg.signals, Silent()), 2)
