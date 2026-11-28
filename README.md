@@ -40,6 +40,19 @@ polymarket:
   funderAddress: ${POLY_FUNDER_ADDRESS}  # your Polymarket profile address (holds the USDC)
 ```
 
+Before starting the live bot, set the variables in the same Bash terminal (the private key input is hidden):
+
+```bash
+read -rs -p "Polymarket private key: " POLY_PRIVATE_KEY; echo
+export POLY_PRIVATE_KEY
+export POLY_FUNDER_ADDRESS='your-polymarket-profile-address'
+pmwallets-copytrade run
+```
+
+Paste the signing wallet's private key when prompted. The variables last only for this terminal session; set them
+again in a new session, or supply them securely to the process manager that starts the bot. The bot does **not**
+automatically load `.env` files. Never share your private key or commit it to a repository.
+
 `pmwallets-copytrade status` prints open positions, today's spend and any order still being confirmed. If the bot
 cannot establish by itself whether an order filled, it keeps the order's reservation (no further BUY can exceed
 your limits because of it) and asks you: check polymarket.com and run

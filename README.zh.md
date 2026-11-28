@@ -38,6 +38,18 @@ polymarket:
   funderAddress: ${POLY_FUNDER_ADDRESS}  # 你的 Polymarket 主页地址（USDC 在这里）
 ```
 
+启动实盘前，在同一个 Bash 终端设置变量（输入私钥时不会显示）：
+
+```bash
+read -rs -p "Polymarket private key: " POLY_PRIVATE_KEY; echo
+export POLY_PRIVATE_KEY
+export POLY_FUNDER_ADDRESS='你的 Polymarket 个人资料地址'
+pmwallets-copytrade run
+```
+
+出现提示时粘贴签名钱包的私钥。这些变量只在当前终端会话中有效；新开终端时需重新设置，或者安全地配置到
+启动机器人的进程管理器中。机器人**不会自动加载** `.env` 文件。不要分享私钥，也不要把私钥提交到仓库。
+
 `pmwallets-copytrade status` 显示持仓、今日花费和仍在确认中的订单。如果机器人自己无法确认某笔订单是否成交，
 它会保留这笔订单的额度预留（后续买入不会因此突破你的上限），并请你到 polymarket.com 核对后，在机器人停止时运行
 `pmwallets-copytrade reconcile <key> --none` 或 `--filled <股数> --usdc <金额>`。每一个决策（包括每次跳过及原因）都追加写入
