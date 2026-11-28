@@ -24,6 +24,8 @@ polymarket:                              # read in live mode and by `pmwallets-c
   #   0 = plain wallet:  your own address holds the funds (you must approve the exchange contracts yourself)
   # privateKey:    the wallet you sign in with (type 1: the Magic key exported from polymarket.com)
   # funderAddress: the account wallet shown in the polymarket.com profile menu (type 0: may be omitted)
+  # For live trading or `check`, uncomment these three lines and set the environment variables (see README).
+  # They stay commented so dry-run does not require a private key. Choose the signatureType for your account.
   # signatureType: 3
   # privateKey: ${POLY_PRIVATE_KEY}
   # funderAddress: ${POLY_FUNDER_ADDRESS}
