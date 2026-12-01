@@ -173,7 +173,8 @@ pmwallets-copytrade mcp --config /绝对路径/config.yaml     # 同样的能力
 3. **充一小笔钱**：在 polymarket.com 点 *Deposit*。polymarket.com 上显示的余额就是机器人能用的余额。
 4. **记下两个值：**
    - `funderAddress` —— polymarket.com **个人资料菜单**里显示的账户钱包地址（不是 MetaMask 地址）；
-   - `privateKey` —— 第 1 步那个 MetaMask 账户的私钥（MetaMask → *账户详情* → *显示私钥*）。
+   - `privateKey` —— 第 1 步那个 MetaMask 账户的私钥（MetaMask → *账户详情* → *显示私钥*）。设成环境变量
+     `POLY_PRIVATE_KEY`（见上文），`config.yaml` 里只写引用。
      放在环境变量里，不要写进 `config.yaml`。
 5. **填配置**：`signatureType: 3`、`privateKey: ${POLY_PRIVATE_KEY}`、`funderAddress: ${POLY_FUNDER_ADDRESS}`，然后运行
    **`pmwallets-copytrade check`**。它不会下单；必须显示出你的余额，并提示 *account may open positions*。
@@ -220,7 +221,7 @@ $0，说明类型或地址填错了。Polymarket 还限制部分地区交易；�
 | `pmwallets.baseUrl` | `https://api.pmwallets.com` | PMWallets API 地址。 |
 | `pmwallets.takeover` | `false` | 从当前占着这个账户推送流的客户端手里接管（对方会停止）。默认：对方在线时拒绝启动。 |
 | `polymarket.signatureType` | — | 账户类型 0–3，见上文。没有默认值：`mode: live` 和 `check` 必填。 |
-| `polymarket.privateKey` | — | 签名订单用的私钥。实盘必填。 |
+| `polymarket.privateKey` | — | 签名订单用的私钥。实盘必填。写成 `${POLY_PRIVATE_KEY}` 并设置这个环境变量：私钥本身不写进 `config.yaml`。 |
 | `polymarket.funderAddress` | — | 存放资金的地址。实盘必填（`signatureType` 为 0 时可不填）。 |
 | `polymarket.apiKey` / `apiSecret` / `apiPassphrase` | 自动派生 | Polymarket CLOB API 凭据；不填则启动时由 `privateKey` 派生。 |
 | `polymarket.clobUrl` | `https://clob.polymarket.com` | Polymarket CLOB 地址。 |
