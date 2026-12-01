@@ -53,6 +53,10 @@ Paste the signing wallet's private key when prompted. The variables last only fo
 again in a new session, or supply them securely to the process manager that starts the bot. The bot does **not**
 automatically load `.env` files. Never share your private key or commit it to a repository.
 
+You can also write the key straight into `config.yaml` (`privateKey: 0x…`) — the bot reads it the same way. The
+environment variable is recommended because the file then holds no secret; if you put the key in the file, make it
+readable only by you (`chmod 600 config.yaml`) and keep it out of any repository, backup or chat.
+
 `pmwallets-copytrade status` prints open positions, today's spend and any order still being confirmed. If the bot
 cannot establish by itself whether an order filled, it keeps the order's reservation (no further BUY can exceed
 your limits because of it) and asks you: check polymarket.com and run
@@ -191,8 +195,8 @@ recommend and document; follow it step by step:
 3. **Deposit** a small amount on polymarket.com (*Deposit*). The balance polymarket.com shows is what the bot trades.
 4. **Copy two values:**
    - `funderAddress` — the account wallet address in the polymarket.com **profile menu** (not the MetaMask address);
-   - `privateKey` — the key of the MetaMask account from step 1 (MetaMask → *Account details* → *Show private key*). Set it as the
-     `POLY_PRIVATE_KEY` environment variable (see above); `config.yaml` only refers to it.
+   - `privateKey` — the key of the MetaMask account from step 1 (MetaMask → *Account details* → *Show private key*). Best set as the
+     `POLY_PRIVATE_KEY` environment variable (see above), or written into `config.yaml` itself.
      Put it in an environment variable, never in `config.yaml`.
 5. **Configure** `signatureType: 3`, `privateKey: ${POLY_PRIVATE_KEY}`, `funderAddress: ${POLY_FUNDER_ADDRESS}` and run
    **`pmwallets-copytrade check`**. It places no order; it must show your balance and *account may open positions*.
@@ -246,7 +250,7 @@ when the account may only close positions.
 | `pmwallets.baseUrl` | `https://api.pmwallets.com` | PMWallets API endpoint. |
 | `pmwallets.takeover` | `false` | Take the account's fill stream over from whichever client holds it (that client stops). Default: refuse to start next to it. |
 | `polymarket.signatureType` | — | Account type 0–3, see above. No default: required for `mode: live` and `check`. |
-| `polymarket.privateKey` | — | Key that signs your orders. Required in live mode. Write it as `${POLY_PRIVATE_KEY}` and set that environment variable: the key itself never goes into `config.yaml`. |
+| `polymarket.privateKey` | — | Key that signs your orders. Required in live mode. Recommended: `${POLY_PRIVATE_KEY}` with that environment variable set; the key written in the file also works (keep the file private). |
 | `polymarket.funderAddress` | — | Address that holds your funds. Required in live mode unless `signatureType` is 0. |
 | `polymarket.apiKey` / `apiSecret` / `apiPassphrase` | derived | Polymarket CLOB API credentials; derived from `privateKey` at start-up when absent. |
 | `polymarket.clobUrl` | `https://clob.polymarket.com` | Polymarket CLOB endpoint. |

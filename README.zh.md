@@ -50,6 +50,9 @@ pmwallets-copytrade run
 出现提示时粘贴签名钱包的私钥。这些变量只在当前终端会话中有效；新开终端时需重新设置，或者安全地配置到
 启动机器人的进程管理器中。机器人**不会自动加载** `.env` 文件。不要分享私钥，也不要把私钥提交到仓库。
 
+也可以直接把私钥写进 `config.yaml`（`privateKey: 0x…`），机器人同样能读到。推荐用环境变量，是因为这样文件里不存任何
+密钥；如果写进文件，请把文件设成只有自己可读（`chmod 600 config.yaml`），也不要放进仓库、备份或聊天里。
+
 `pmwallets-copytrade status` 显示持仓、今日花费和仍在确认中的订单。如果机器人自己无法确认某笔订单是否成交，
 它会保留这笔订单的额度预留（后续买入不会因此突破你的上限），并请你到 polymarket.com 核对后，在机器人停止时运行
 `pmwallets-copytrade reconcile <key> --none` 或 `--filled <股数> --usdc <金额>`。每一个决策（包括每次跳过及原因）都追加写入
@@ -173,8 +176,8 @@ pmwallets-copytrade mcp --config /绝对路径/config.yaml     # 同样的能力
 3. **充一小笔钱**：在 polymarket.com 点 *Deposit*。polymarket.com 上显示的余额就是机器人能用的余额。
 4. **记下两个值：**
    - `funderAddress` —— polymarket.com **个人资料菜单**里显示的账户钱包地址（不是 MetaMask 地址）；
-   - `privateKey` —— 第 1 步那个 MetaMask 账户的私钥（MetaMask → *账户详情* → *显示私钥*）。设成环境变量
-     `POLY_PRIVATE_KEY`（见上文），`config.yaml` 里只写引用。
+   - `privateKey` —— 第 1 步那个 MetaMask 账户的私钥（MetaMask → *账户详情* → *显示私钥*）。推荐设成环境变量
+     `POLY_PRIVATE_KEY`（见上文），也可以直接写进 `config.yaml`。
      放在环境变量里，不要写进 `config.yaml`。
 5. **填配置**：`signatureType: 3`、`privateKey: ${POLY_PRIVATE_KEY}`、`funderAddress: ${POLY_FUNDER_ADDRESS}`，然后运行
    **`pmwallets-copytrade check`**。它不会下单；必须显示出你的余额，并提示 *account may open positions*。
@@ -221,7 +224,7 @@ $0，说明类型或地址填错了。Polymarket 还限制部分地区交易；�
 | `pmwallets.baseUrl` | `https://api.pmwallets.com` | PMWallets API 地址。 |
 | `pmwallets.takeover` | `false` | 从当前占着这个账户推送流的客户端手里接管（对方会停止）。默认：对方在线时拒绝启动。 |
 | `polymarket.signatureType` | — | 账户类型 0–3，见上文。没有默认值：`mode: live` 和 `check` 必填。 |
-| `polymarket.privateKey` | — | 签名订单用的私钥。实盘必填。写成 `${POLY_PRIVATE_KEY}` 并设置这个环境变量：私钥本身不写进 `config.yaml`。 |
+| `polymarket.privateKey` | — | 签名订单用的私钥。实盘必填。推荐写成 `${POLY_PRIVATE_KEY}` 并设置这个环境变量；直接写私钥也能用（文件要保管好）。 |
 | `polymarket.funderAddress` | — | 存放资金的地址。实盘必填（`signatureType` 为 0 时可不填）。 |
 | `polymarket.apiKey` / `apiSecret` / `apiPassphrase` | 自动派生 | Polymarket CLOB API 凭据；不填则启动时由 `privateKey` 派生。 |
 | `polymarket.clobUrl` | `https://clob.polymarket.com` | Polymarket CLOB 地址。 |
