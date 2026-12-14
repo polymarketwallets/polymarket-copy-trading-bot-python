@@ -101,6 +101,18 @@ support@pmwallets.com。文件里有机器人版本、`check` 结果、去掉密
   会按订单号退避反复查询，直到确认成交或确认没有成交 —— 重启后也会继续。根本没收到回报的订单没有订单号可查：
   如果出现形状相符的成交，机器人不会去猜它属于谁（可能是你手动下的，也可能是跟另一位交易者的单），而是交给你
   `reconcile`；
+- **核对链上结算**：Polymarket 先报撮合结果、再在链上结算，结算可能失败（FAILED 之后还可能变成 CONFIRMED）。
+  机器人在撮合时就记账（跟单不等链），但从不记 FAILED 的成交：成交全部 FAILED 的订单保持待确认（预留额度不释放），
+  之后有成交变成 CONFIRMED 就记上（一天后仍没有就交给 `reconcile`）。已记账的成交会一直核对到 CONFIRMED；记账 5 分钟后
+  仍与账面不符的，日志里报 `settlement_mismatch` 错误并继续核对一天。CONFIRMED 比账面多的会立即补记（CONFIRMED 是终态）；
+  比账面少的机器人不会自行改账（FAILED 还可能结算成功），
+  请到 polymarket.com 核对：卖出失败没交出去的股数仍在钱包里。一天后仍未按账面结算的成交会继续保留它的保护
+  （卖单的股数不会被任何退出卖掉，买单的预留额度和该标的不释放），直到你核对后运行
+  `reconcile <key> --release --settled <实际结算的股数>`（买单填实际到账的股数；与账面不同时还要加 `--usdc <实际花费总额>`）。`status` 会列出仍在核对的成交。
+  已知限制：结算更正发生在部分退出之后时，只修正持仓的平均成本，不回改已记录的那次卖出盈亏；没读到下单回包的部分成交，
+  一天后交给人工（订单结束后 Polymarket 不再报告它的总成交量）。
+  **降级到 1.1.0 以下之前**：先停掉机器人，用 1.1.0 对同一份配置运行 `status`，把所有待确认订单和仍在核对的成交
+  （包括已过期的）都处理完 —— 旧版本会忽略并删掉这些记录，它们提供的保护也随之失效；
 - 每 10 分钟清理一次已结算的市场，让它们不再占用仓位上限。
 
 **部署在哪里。** PMWallets 的服务器在英国，但 Polymarket 不接受来自英国、美国、德国、法国等国家的新 API 订单
@@ -212,6 +224,10 @@ Polymarket 的[授权示例](https://github.com/Polymarket/py-clob-client-v2/blo
 （上面的授权示例目前还不包含它们）；polymarket.com 上创建的账户，在 polymarket.com 弹出授权提示时确认即可。
 `check` 会单独一行报告 pUSD 对 ExchangeV3 的授权；它看不到 PositionManager 那一项：缺了它，V2 市场的卖出会被拒绝并重试。
 
+**授权要给最大额度。** 2026-12-29 起 Polymarket 只认最大额度的 pUSD 授权（`2^256 − 1`，即
+`approve(spender, type(uint256).max)` 设的值）：授权额度小于最大值的钱包，下单一律按授权不足拒绝，即使额度够这笔单。
+`check` 遇到低于最大值的授权会报错并列出合约地址，对该合约重新授权最大额度即可。
+
 不管哪种类型，改成 `mode: live` 之前都先运行 `pmwallets-copytrade check`。如果 polymarket.com 上有钱、`check` 却显示余额
 $0，说明类型或地址填错了。Polymarket 还限制部分地区交易；账户只能平仓时，`check` 会提示。
 
@@ -255,7 +271,7 @@ $0，说明类型或地址填错了。Polymarket 还限制部分地区交易；�
 | `pmwallets-copytrade run [--config file] [--json]` | 启动机器人（`--json`：每个事件一行 JSON 日志）。 |
 | `pmwallets-copytrade check [--config file]` | 不下单地检查实盘准备：key、订阅、账户类型、余额、限制。 |
 | `pmwallets-copytrade status [--config file]` | 持仓、今日花费、待确认订单、正在重试的退出。 |
-| `pmwallets-copytrade reconcile [<key> --none \| <key> --filled <股数> --usdc <金额>]` | 人工确认机器人自己无法核实的订单。需在机器人停止时运行。 |
+| `pmwallets-copytrade reconcile [<key> --none \| <key> --filled <股数> --usdc <金额> \| <key> --release --settled <股数> [--usdc <金额>]]` | 人工确认机器人自己无法核实的订单；`--release` 在你核对实际结算股数后，解除一天后仍未结算的成交的保护。需在机器人停止时运行。 |
 | `pmwallets-copytrade diagnose [--config file]` | 生成给技术支持的 `pmw-diagnose-<时间>.json.gz`（不含密钥，见上文）。 |
 | `pmwallets-copytrade --version` | 显示版本号。 |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | PMWallets API、WebSocket 和 Polymarket CLOB 都会走代理。 |

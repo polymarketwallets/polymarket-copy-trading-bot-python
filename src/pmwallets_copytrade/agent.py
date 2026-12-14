@@ -62,6 +62,9 @@ class OrderRequest:
 # was sent now. verify: check the account's trades before acting again.
 
 VERIFY_NOTE = "the result is not certain: check `trades` / `positions` before sending another order for this. Retrying with the same key never sends twice."
+# an order seen matched whose settlement is open: nothing the tools show can say it will not still go through
+MATCHED_NOTE = ("it matched, and its settlement on chain is not final yet: do not send it again with a new key — it may still go through; "
+                "ask a human to check the order on polymarket.com. Retrying with the same key never sends twice.")
 
 # String.prototype.trim's whitespace
 _JS_WS = "\t\n\v\f\r                  　﻿"
@@ -417,14 +420,19 @@ async def place_order(cfg: Config, ex: AgentExchange, req: OrderRequest, keys: O
     except Exception as e:
         # the gateway reports send failures as outcomes; a raise here is unexpected, and the order may have left
         r = OrderOutcome(orderId="", status="unknown", shares=0, usdc=0, feeUsdc=0, netShares=0, reason=f"error while sending: {e}"[:300], recheck=True)
-    got_shares = r.netShares if req.side == "buy" else r.shares
+    # a SELL's books may take off more than was seen filled (shares that may still go): the caller is shown what was seen
+    seen_shares, seen_usdc = r.observed if r.observed is not None else (r.shares, r.usdc)
+    got_shares = r.netShares if req.side == "buy" else seen_shares
     result: dict[str, Any] = {
         **base, **asked, "status": r.status,
         **({"orderId": r.orderId} if r.orderId else {}),
-        **({"shares": from_micro(got_shares), "usdc": from_micro(r.usdc), "fee": from_micro(r.feeUsdc),
-            "avgPrice": (r.usdc * UNIT // r.shares) / 1e6 if r.shares > 0 else None} if r.status == "filled" else {}),
+        **({"shares": from_micro(got_shares), "usdc": from_micro(seen_usdc), "fee": from_micro(r.feeUsdc),
+            "avgPrice": (seen_usdc * UNIT // seen_shares) / 1e6 if seen_shares > 0 else None} if r.status == "filled" else {}),
+        # filled, but not every trade is CONFIRMED on chain yet: settlement can still fail, and then nothing moved
+        **({"settlement": "pending"} if r.status == "filled" and r.unconfirmed else {}),
         **({"reason": r.reason} if r.reason else {}),
-        **({"verify": True, "note": VERIFY_NOTE} if r.status == "unknown" or r.recheck else {}),
+        **({"settlement": "pending", "verify": True, "note": MATCHED_NOTE} if r.status == "none" and (r.sawFailed or r.sawMatched)
+           else {"verify": True, "note": VERIFY_NOTE} if r.status == "unknown" or r.recheck else {}),
     }
     if req.key:
         keys.record(req.key, result)

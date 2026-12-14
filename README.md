@@ -111,6 +111,22 @@ rejected order.
   or its absence — is certain, even across restarts. One that got no answer at all has no id to look up: if a
   matching trade appears, the bot does not guess whose it is (it could be yours by hand, or another trader's copy)
   and hands it to you to `reconcile`;
+- **settlement is checked**: Polymarket reports a match before it settles on chain, and settlement can fail (a
+  FAILED trade can still turn CONFIRMED later). The bot books a fill at the match, so copying never waits for the
+  chain, and never books a trade that FAILED: an order whose trades all FAILED stays open, reservation and all, and is
+  booked if one turns CONFIRMED (after a day it goes to `reconcile`). A booked fill is then watched until its trades
+  are CONFIRMED; one not settled as booked 5 minutes later is reported as `settlement_mismatch` (an error in the log)
+  and watched for a day. More CONFIRMED than booked is booked at once (CONFIRMED is final); less is never taken off the
+  books by the bot on its own — a FAILED can still settle — so check polymarket.com: shares a failed SELL did not deliver are still in the wallet. A fill still unsettled after a day keeps
+  what it protects — a SELL's shares out of every exit, a BUY's reservation and outcome — until you have checked it and
+  run `reconcile <key> --release --settled <shares that really settled>` (for a BUY, the shares that arrived; one that
+  settled other than booked also takes `--usdc <total it really cost>`). `status` lists the fills being checked.
+  Known limits: a fill booked before a partial exit keeps the exit's cost split as it was (only the position's average
+  cost is corrected), and a partial fill whose order answer was never read goes to the operator after a day (Polymarket
+  does not report an order's total once it is done).
+  **Before downgrading below 1.1.0**: stop the bot, run `status` with 1.1.0 on the same config, and settle every order
+  still being confirmed and every fill still being checked (expired ones included) — an older release ignores and
+  then deletes these records, and with them the protection they give;
 - resolved markets are swept every 10 minutes so they stop counting against the caps.
 
 **Where to run it.** PMWallets' servers are in the United Kingdom, but Polymarket does not accept new API orders
@@ -237,6 +253,11 @@ A plain wallet sends both itself (the example above does not include them yet); 
 polymarket.com, accept the approval prompt polymarket.com shows. `check` reports the pUSD approval for ExchangeV3 on a
 line of its own. It cannot see the PositionManager one: without it, SELLs in V2 markets are rejected and retried.
 
+**Approve the maximum amount.** From 2026-12-29 Polymarket accepts only the maximum pUSD allowance
+(`2^256 − 1`, what `approve(spender, type(uint256).max)` sets): an order from a wallet with any smaller allowance is
+rejected for insufficient allowance, even when the allowance covers it. `check` fails on an allowance below the
+maximum and names the contract; approve that contract again with the maximum.
+
 Whatever the type, run `pmwallets-copytrade check` before `mode: live`. A balance of $0 while polymarket.com shows
 money means the type or the address is wrong. Polymarket also restricts trading from some regions; `check` reports
 when the account may only close positions.
@@ -281,7 +302,7 @@ when the account may only close positions.
 | `pmwallets-copytrade run [--config file] [--json]` | Start the bot (`--json`: one JSON log line per event). |
 | `pmwallets-copytrade check [--config file]` | Verify the trading setup without trading: key, subscriptions, account type, balance, restrictions. |
 | `pmwallets-copytrade status [--config file]` | Open positions, today's spend, orders still being confirmed, exits being retried. |
-| `pmwallets-copytrade reconcile [<key> --none \| <key> --filled <shares> --usdc <usdc>]` | Settle an order the bot could not verify by itself. Run with the bot stopped. |
+| `pmwallets-copytrade reconcile [<key> --none \| <key> --filled <shares> --usdc <usdc> \| <key> --release --settled <shares> [--usdc <usdc>]]` | Settle an order the bot could not verify by itself; `--release` ends the hold of a fill still unsettled after a day once you have checked how many shares really settled. Run with the bot stopped. |
 | `pmwallets-copytrade diagnose [--config file]` | Write `pmw-diagnose-<time>.json.gz` for support (no keys; see above). |
 | `pmwallets-copytrade --version` | Print the version. |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | Honoured for the PMWallets API, the WebSocket and the Polymarket CLOB. |

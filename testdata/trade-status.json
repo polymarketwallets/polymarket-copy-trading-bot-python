@@ -1,0 +1,16 @@
+{
+  "_doc": "How each implementation reads a trade's `status` (CLOB /data/trades). Polymarket books a match before it settles: MATCHED, then CONFIRMED or FAILED (MINED/RETRYING on older engines), and a FAILED can still be followed by CONFIRMED: only CONFIRMED is final. failed = moved nothing (not counted); pending = not settled yet; anything unknown is pending.",
+  "cases": [
+    { "status": "CONFIRMED", "expect": "confirmed" },
+    { "status": "confirmed", "expect": "confirmed" },
+    { "status": "TRADE_STATUS_CONFIRMED", "expect": "confirmed" },
+    { "status": "FAILED", "expect": "failed" },
+    { "status": "TRADE_STATUS_FAILED", "expect": "failed" },
+    { "status": "MATCHED", "expect": "pending" },
+    { "status": "MINED", "expect": "pending" },
+    { "status": "RETRYING", "expect": "pending" },
+    { "status": "", "expect": "pending" },
+    { "status": null, "expect": "pending" },
+    { "status": "SOMETHING_NEW", "expect": "pending" }
+  ]
+}

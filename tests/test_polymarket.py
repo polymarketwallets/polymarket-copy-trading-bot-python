@@ -7,8 +7,8 @@ from py_clob_client_v2.exceptions import PolyApiException
 
 from pmwallets_copytrade.config import PolymarketConfig
 from pmwallets_copytrade.polymarket import (
-    CONDITIONAL_V2, EXCHANGE_V3, Market, OrderMatch, PolymarketGateway, attribute_fills, classify_post, exchange_v3_approval, id_kind,
-    market_protocol, order_asset,
+    CONDITIONAL_V2, EXCHANGE_V3, MAX_ALLOWANCE, Market, OrderMatch, PolymarketGateway, Settled, approval_state, attribute_fills, classify_post,
+    exchange_v3_approval, id_kind, market_protocol, order_asset, trade_settlement,
 )
 from pmwallets_copytrade.units import to_micro
 
@@ -231,9 +231,40 @@ async def test_reads_the_market_version_from_the_clob():
 
 
 def test_exchange_v3_approval_by_address_in_any_case():
-    assert exchange_v3_approval({EXCHANGE_V3.lower(): 5}) == "approved"
+    assert exchange_v3_approval({EXCHANGE_V3.lower(): MAX_ALLOWANCE}) == "approved"
     assert exchange_v3_approval({"0xA": 1, EXCHANGE_V3: 0}) == "zero"
     assert exchange_v3_approval({"0xA": 1}) == "missing"
+
+
+def test_only_the_maximum_allowance_counts_as_approved():
+    # from 2026-12-29 a smaller allowance rejects orders even when it covers them; this is what the CLOB reports for a
+    # wallet approved the usual way
+    assert str(MAX_ALLOWANCE) == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    assert approval_state(MAX_ALLOWANCE) == "approved"
+    assert approval_state(MAX_ALLOWANCE - 1) == "partial"
+    assert approval_state(to_micro(1_000_000)) == "partial"
+    assert approval_state(0) == "zero"
+    assert exchange_v3_approval({EXCHANGE_V3: to_micro(500)}) == "partial"
+
+
+STATUS_CASES = json.loads((Path(__file__).resolve().parents[1] / "testdata" / "trade-status.json").read_text())["cases"]
+
+
+@pytest.mark.parametrize("c", STATUS_CASES, ids=[json.dumps(c["status"]) for c in STATUS_CASES])
+def test_trade_settlement_shared_contract(c):
+    assert trade_settlement(c["status"]) == c["expect"]
+
+
+def test_a_failed_trade_moved_nothing():
+    f = attribute_fills([T(status="CONFIRMED"), T(size="5", status="MATCHED"), T(size="7", status="FAILED")], "0xa", 0)
+    assert f.shares == to_micro(15)
+    assert f.usdc == to_micro("7.5")
+    assert f.confirmed == Settled(to_micro(10), to_micro(5), 0)
+    assert f.failedShares == to_micro(7)
+    only = attribute_fills([T(status="FAILED")], "0xa", 0)
+    assert only.shares == 0 and only.orderIds == []
+    # an order whose id was lost: a FAILED trade that fits is still shown to the operator — it may yet turn CONFIRMED
+    assert attribute_fills([T(status="FAILED")], None, SINCE, match()).candidates == [{"orderId": "0xa", "shares": to_micro(10), "usdc": to_micro(5)}]
 
 
 def T(**o):
@@ -412,3 +443,93 @@ async def test_gives_up_on_a_slow_gamma_as_a_whole_not_per_phase(monkeypatch):
                           httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     m = await asyncio.wait_for(g.market(_CID, 0, True), 1.0)
     assert m.endDate == "2026-09-25T00:00:00Z"
+
+
+# ── reading what an order did (settle)
+def settle_gw(trades, post=None):
+    g, clob = routing_gw()
+    clob.get_trades = lambda params, only_first_page=False: trades
+    if post is not None:
+        clob.post_order = lambda signed, order_type: post
+    return g
+
+
+def _tr(**o):
+    return T(**{"taker_order_id": "0xo", "size": "10", "price": "0.5", **o})
+
+
+async def test_settle_booked_at_the_match_and_unconfirmed_until_every_trade_is_confirmed():
+    m = await settle_gw([_tr(status="MATCHED")]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (m.status, m.shares, m.unconfirmed) == ("filled", to_micro(10), True)
+    c = await settle_gw([_tr(status="CONFIRMED")]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (c.status, c.unconfirmed) == ("filled", False)
+
+
+async def test_settle_confirmed_beside_failed_is_not_settled():
+    r = await settle_gw([_tr(size="4", status="CONFIRMED"), _tr(size="6", status="FAILED")]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (r.status, r.shares, r.unconfirmed) == ("filled", to_micro(4), True)
+    assert (r.observedShares, r.confirmed) == (to_micro(10), (to_micro(4), to_micro(4), to_micro(2)))
+
+
+async def test_settle_history_showing_less_than_the_response_is_not_settled():
+    r = await settle_gw([_tr(size="4", status="CONFIRMED")]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (r.status, r.shares, r.unconfirmed, r.toldShares) == ("filled", to_micro(4), True, to_micro(10))
+    a = await settle_gw([_tr(status="CONFIRMED")]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert a.unconfirmed is False
+
+
+async def test_settle_failed_beside_others_buy_books_what_did_not_fail_sell_books_them_as_gone():
+    trades = [_tr(size="6", status="CONFIRMED"), _tr(size="4", status="FAILED")]
+    b = await settle_gw(trades).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (b.status, b.shares, b.unconfirmed) == ("filled", to_micro(6), True)
+    s = await settle_gw([{**t, "side": "SELL"} for t in trades]).sell_fak(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (s.status, s.shares, s.usdc, s.unconfirmed, s.observed) == ("filled", to_micro(10), to_micro(5), True, (to_micro(6), to_micro(3)))
+
+
+async def test_settle_sell_history_short_of_the_response_books_what_it_said():
+    post = {"success": True, "orderID": "0xo", "status": "matched", "makingAmount": "10", "takingAmount": "5"}
+    s = await settle_gw([_tr(size="4", status="CONFIRMED", side="SELL")], post).sell_fak(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (s.status, s.shares, s.usdc, s.unconfirmed, s.toldShares) == ("filled", to_micro(10), to_micro(5), True, to_micro(10))
+
+
+async def test_settle_no_figures_total_unknown_and_first_failed_count_as_seen():
+    post = {"success": True, "orderID": "0xo", "status": "matched"}
+    r = await settle_gw([_tr(size="4", status="CONFIRMED"), _tr(size="6", status="FAILED")], post).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (r.status, r.shares, r.unconfirmed, r.toldShares, r.totalUnknown) == ("filled", to_micro(4), True, to_micro(10), True)
+    a = await settle_gw([_tr(status="CONFIRMED")], post).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (a.unconfirmed, a.totalUnknown) == (True, True)
+
+
+async def test_settle_matched_without_figures_or_history_is_not_booked():
+    r = await settle_gw([], {"success": True, "orderID": "0xo", "status": "matched"}).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (r.status, r.shares, r.reason, r.recheck, r.sawMatched, r.seenShares) == ("none", 0, "matched_amount_unknown", True, True, 0)
+
+
+async def test_settle_filled_unsettled_without_order_id():
+    r = await settle_gw([], {"success": True, "status": "matched", "makingAmount": "5", "takingAmount": "10"}).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (r.status, r.orderId, r.unconfirmed) == ("filled", "", True)
+
+
+def test_signed_shares():
+    from pmwallets_copytrade.polymarket import signed_shares
+
+    class O:
+        makerAmount = "18990000"
+        takerAmount = "9300000"
+
+    class Nested:
+        order = {"makerAmount": "5000000", "takerAmount": "10000000"}
+    assert signed_shares(O(), "sell") == 18_990_000
+    assert signed_shares(Nested(), "buy") == 10_000_000
+    for bad in ({}, None, {"makerAmount": "1.5"}, {"makerAmount": "0"}):
+        assert signed_shares(bad, "sell") is None
+
+
+async def test_settle_from_the_response_alone_is_unconfirmed():
+    r = await settle_gw([]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (r.status, r.shares, r.unconfirmed) == ("filled", to_micro(10), True)
+
+
+async def test_settle_every_trade_failed_books_nothing_not_even_from_the_response():
+    r = await settle_gw([_tr(status="FAILED")]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (r.status, r.shares, r.reason, r.recheck, r.sawFailed) == ("none", 0, "settlement_failed", True, True)

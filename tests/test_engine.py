@@ -9,7 +9,9 @@ import pytest
 from pmwallets import FillMeta
 from pmwallets_copytrade.config import TargetConfig, build_config
 from pmwallets_copytrade.engine import CopyEngine, signal_target
-from pmwallets_copytrade.polymarket import Book, Level, Market, OrderOutcome, Token, TradeFill
+from dataclasses import replace
+
+from pmwallets_copytrade.polymarket import Book, Level, Market, OrderOutcome, Settled, Token, TradeFill
 from pmwallets_copytrade.signals import poll_signals, read_signals
 from pmwallets_copytrade.state import BotState, InstanceLock
 from pmwallets_copytrade.units import to_micro
@@ -82,7 +84,11 @@ class FakeExchange:
 
     async def fills_of(self, order_id, condition_id, since_ms, match=None):
         self.fills_calls.append(order_id)
-        return self.late_fill
+        f = self.late_fill
+        # a fill given without settlement detail counts as CONFIRMED in full; raw_fill: nothing of it is CONFIRMED
+        if f.confirmed is None:
+            f = replace(f, confirmed=Settled() if getattr(self, "raw_fill", False) or f.failedShares else Settled(f.shares, f.usdc, f.feeShares))
+        return f
 
     async def token_balance(self, token_id, v2):
         self.v2s.append(("balance", v2))
@@ -585,7 +591,14 @@ async def test_exit_outlives_the_position_while_a_dca_add_is_unconfirmed(tmp_pat
     await h.engine.tick()
     assert len(h.ex.sells) == 2
     assert h.state.positions() == []
+    # the late add is still being settled (nothing said how much it bought in all): the exit stays until it is
+    h.clock["t"] = NOW + 6 * 60_000
+    await h.engine.tick()
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.unsettled() == []
     assert h.state.pending_exits() == []
+    assert len(h.ex.sells) == 2
 
 
 async def test_sell_during_unconfirmed_buy_is_dropped_once_reconciled_as_none(tmp_path):
@@ -909,3 +922,878 @@ async def test_the_polling_loop_stops_on_a_plan_without_signals(tmp_path):
 
     h.cfg.signals.pollSec = 0.001
     await asyncio.wait_for(poll_signals(Refused(), h.engine, h.cfg.signals, Silent()), 2)
+
+
+# ── settlement on chain (a match is booked before it settles)
+B = 19_000_000
+COST = 9_690_000  # the default BUY: 19 shares at 0.51
+
+
+def unconfirmed(order_id, told=0, shares_override=None):
+    def r(shares, limit):
+        n = shares_override if shares_override is not None else shares
+        return OrderOutcome(order_id, "filled", n, n * limit // 1_000_000, 0, n, unconfirmed=True, toldShares=told or 0)
+    return r
+
+
+def failed_fill(n):
+    return TradeFill(failedShares=n)
+
+
+def confirmed_fill(n, usdc):
+    return TradeFill(shares=n, usdc=usdc, orderIds=["o1"], confirmed=Settled(n, usdc, 0))
+
+
+def snapshot(h):
+    return json.dumps({"p": h.state.positions(),
+                       "s": h.state.spent_today(datetime.fromtimestamp(NOW / 1000, timezone.utc))}, sort_keys=True)
+
+
+def none_failed(shares, limit):
+    return OrderOutcome("o1", "none", 0, 0, 0, 0, reason="settlement_failed", recheck=True)
+
+
+async def test_settlement_booked_at_once_and_watched_until_confirmed(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.position(T1, "1001")["shares"] == str(B)
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["orderId"] == "o1" and u[0]["side"] == "buy" and u[0]["shares"] == str(B)
+    assert h.last()["decision"] == "bought" and h.last()["settlement"] == "pending"
+    h.ex.late_fill = confirmed_fill(B, COST)
+    await h.engine.tick()  # not due yet
+    assert h.ex.fills_calls == []
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.ex.fills_calls == ["o1"]
+    assert h.state.unsettled() == []
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"], p["buyCount"]) == (str(B), str(COST), 1)
+    assert h.last()["decision"] == "settlement_confirmed"
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+async def test_settlement_mismatch_never_moves_the_books(tmp_path, side):
+    h = H(tmp_path, LIVE)
+    if side == "sell":
+        await h.engine.on_fill(fill(), WS)  # a plain, settled BUY
+        h.ex.sell_result = unconfirmed("o1")
+        await h.engine.on_fill(fill(side="SELL"), WS)
+    else:
+        h.ex.buy_result = unconfirmed("o1")
+        await h.engine.on_fill(fill(), WS)
+    books = snapshot(h)
+    h.ex.late_fill = failed_fill(B)
+    h.clock["t"] += 1_000
+    await h.engine.tick()  # FAILED, inside the grace period: nothing said yet
+    assert "settlement_mismatch" not in h.kinds()
+    h.clock["t"] = NOW + 5 * 60_000 + 1
+    for _ in range(3):
+        await h.engine.tick()
+        h.clock["t"] += 11 * 60_000
+    assert h.kinds().count("settlement_mismatch") == 1
+    m = next(d for d in h.decisions() if d["decision"] == "settlement_mismatch")
+    assert (m["side"], m["booked"], m["confirmed"], m["failed"]) == (side, 19, 0, 19)
+    assert snapshot(h) == books
+    assert len(h.ex.sells) == (1 if side == "sell" else 0)  # nothing re-sold
+    h.clock["t"] = NOW + 24 * 3600_000 + 60_000
+    await h.engine.tick()
+    assert "settlement_unresolved" in h.kinds()
+    assert snapshot(h) == books
+    # what it protects stays after the day — no more lookups — until the operator releases it
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["expired"] is True
+    calls = len(h.ex.fills_calls)
+    h.clock["t"] += 3600_000
+    await h.engine.tick()
+    assert len(h.ex.fills_calls) == calls
+    await h.engine.release_settlement(u[0]["key"], 0, 0)
+    assert h.state.unsettled() == []
+    assert h.last()["decision"] == "settlement_released" and h.last()["settled"] == 0
+
+
+async def test_settlement_failed_then_confirmed_closes_the_watch(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = failed_fill(B)
+    h.clock["t"] = NOW + 5 * 60_000 + 1
+    await h.engine.tick()
+    assert "settlement_mismatch" in h.kinds()
+    again = h.restart()  # survives a restart
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.clock["t"] += 20 * 60_000
+    await again.tick()
+    assert BotState(h.dir, "live").unsettled() == []
+    assert h.last()["decision"] == "settlement_confirmed"
+
+
+async def test_settlement_all_failed_order_stays_open_and_is_booked_if_confirmed(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = none_failed
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = failed_fill(B)
+    for _ in range(8):
+        h.clock["t"] += 2 * 60_000
+        await h.engine.tick()
+    assert h.state.position(T1, "1001") is None
+    po = h.state.pending_orders()
+    assert len(po) == 1 and po[0]["orderId"] == "o1"  # not given up after 5 minutes
+    assert h.state.reserved_usdc() > 0
+    assert "confirmed_no_fill" not in h.kinds()
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == (str(B), str(COST))
+    assert h.state.pending_orders() == []
+    assert h.last()["decision"] == "late_fill"
+
+
+async def test_settlement_once_seen_failed_an_empty_lookup_does_not_give_up(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "none", 0, 0, 0, 0, reason="settlement_failed", recheck=True, sawFailed=True)
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.pending_orders()[0].get("sawFailed") is True
+    h.ex.raw_fill = True  # the history then shows nothing at all
+    for _ in range(8):
+        h.clock["t"] += 2 * 60_000
+        await h.engine.tick()
+    assert [p["orderId"] for p in h.state.pending_orders()] == ["o1"]
+    assert "confirmed_no_fill" not in h.kinds()
+    h.clock["t"] = NOW + 24 * 3600_000 + 60_000
+    await h.engine.tick()
+    assert "FAILED" in h.state.pending_orders()[0]["needsReconcile"]
+
+
+async def test_settlement_late_sell_with_failed_trades_books_them_as_gone(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "none", 0, 0, 0, 0, reason="order couldn't be fully filled", recheck=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=11_000_000, usdc=5_390_000, orderIds=["s1"], confirmed=Settled(11_000_000, 5_390_000, 0),
+                               failedShares=8_000_000, failedUsdc=3_920_000)
+    h.ex.sell_result = filled("s2")
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001") is None
+    assert len(h.ex.sells) == 1  # nothing re-sold
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["side"] == "sell" and u[0]["shares"] == str(B)
+
+
+async def test_settlement_all_confirmed_takes_the_net_shares(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeShares=190_000, orderIds=["o1"], confirmed=Settled(B, COST, 190_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.last()["decision"] == "settlement_confirmed"
+    assert h.state.position(T1, "1001")["shares"] == "18810000"
+    assert h.state.unsettled() == []
+
+
+async def test_settlement_within_rounding_settles_with_the_exact_figure(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 4_000_000, 1_960_000, 0, 4_000_000, unconfirmed=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = confirmed_fill(4_005_000, 1_962_450)
+    h.ex.sell_result = filled("s2")
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert "settlement_confirmed" in h.kinds()
+    assert h.state.unsettled() == []
+    assert [x[1] for x in h.ex.sells] == [19_000_000, 14_995_000]  # the exit sells what is really left
+
+
+async def test_settlement_unsettled_fill_without_order_id_is_not_booked(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True)
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.position(T1, "1001") is None
+    po = h.state.pending_orders()
+    assert [p["orderId"] for p in po] == [None] and po[0]["sawMatched"] is True
+    assert h.last()["decision"] == "buy_unconfirmed"
+    # no look-alike trade shows up: it is not given up as unfilled — after a day the operator decides
+    h.ex.late_fill = TradeFill(candidates=[])
+    for _ in range(8):
+        h.clock["t"] += 2 * 60_000
+        await h.engine.tick()
+    assert [p["orderId"] for p in h.state.pending_orders()] == [None]
+    assert h.state.reserved_usdc() > 0
+    h.clock["t"] = NOW + 24 * 3600_000 + 60_000
+    await h.engine.tick()
+    assert h.state.pending_orders()[0].get("needsReconcile")
+
+
+async def test_settlement_empty_history_settles_nothing(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 5_000, 2_450, 0, 5_000, unconfirmed=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.raw_fill = True
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert len(h.state.unsettled()) == 1
+    assert "settlement_confirmed" not in h.kinds()
+
+
+async def test_settlement_buy_fewer_net_shares_keeps_its_cost(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeShares=190_000, orderIds=["o1"], confirmed=Settled(B, COST, 190_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("18810000", str(COST))
+
+
+async def test_settlement_expired_buy_released_with_more_adds_them(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=2_040_000, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0),
+                               failedShares=15_000_000, failedUsdc=7_650_000)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    u = h.state.unsettled()
+    assert u[0]["expired"] is True
+    with pytest.raises(RuntimeError, match="--usdc"):
+        await h.engine.release_settlement(u[0]["key"], B)
+    await h.engine.release_settlement(u[0]["key"], B, COST)
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == (str(B), str(COST))
+
+
+async def test_settlement_sell_logs_what_was_seen_sold(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19 at 0.51, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 10_000_000, 5_000_000, 0, 10_000_000, unconfirmed=True,
+                                                          observed=(4_000_000, 2_000_000))
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    d = h.last()
+    assert (d["decision"], d["shares"], d["usdc"], d["bookedOff"], d["pnl"]) == ("sold", 4, "$2.00", 10, "$-0.04")
+    assert h.state.position(T1, "1001")["shares"] == "9000000"
+
+
+async def test_settlement_buy_other_usdc_moves_the_cost(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = confirmed_fill(B, COST - 190_000)
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST - 190_000)
+
+
+async def test_settlement_no_new_position_while_the_last_sell_settles(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = unconfirmed("s1")
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert h.state.position(T1, "1001") is None
+    await h.engine.on_fill(fill(), WS)  # the target buys again before our SELL settled
+    assert h.last()["decision"] == "skipped_order_unconfirmed"
+    assert len(h.ex.buys) == 1
+
+
+async def test_settlement_resolved_market_takes_its_watches(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.market_ = Market("CID", "Will it?", True, True, True, "2026-12-31T00:00:00Z", [Token("1001", "Yes", winner=True)])
+    await h.engine.sweep_settled()
+    assert h.state.positions() == []
+    # the BUY may still spend its reservation: it stays watched, but brings no shares into a resolved market
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["marketClosed"] is True
+    h.ex.late_fill = confirmed_fill(25_000_000, 12_750_000)
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.positions() == []
+
+
+async def test_settlement_buy_settling_with_its_position_sold_holds_the_outcome(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    await h.engine.on_fill(fill(side="SELL"), WS)  # the 4 are sold
+    assert h.state.position(T1, "1001") is None
+    h.ex.buy_result = unconfirmed("o2")
+    await h.engine.on_fill(fill(), WS)
+    assert h.last()["decision"] == "skipped_order_unconfirmed"
+    assert len(h.ex.buys) == 1
+
+
+async def test_settlement_matched_without_figures_is_not_booked_nor_given_up(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "none", 0, 0, 0, 0, reason="matched_amount_unknown", recheck=True, sawMatched=True)
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.position(T1, "1001") is None
+    h.ex.raw_fill = True
+    for _ in range(8):
+        h.clock["t"] += 2 * 60_000
+        await h.engine.tick()
+    assert [p["orderId"] for p in h.state.pending_orders()] == ["o1"]
+    h.ex.raw_fill = False
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["shares"] == str(B)
+
+
+async def test_settlement_history_short_after_grace_is_not_settled(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = confirmed_fill(4_000_000, 2_040_000)
+    h.clock["t"] = NOW + 5 * 60_000 + 1
+    await h.engine.tick()
+    assert "settlement_confirmed" not in h.kinds()
+    m = next(d for d in h.decisions() if d["decision"] == "settlement_mismatch")
+    assert (m["booked"], m["confirmed"]) == (4, 4)
+    assert len(h.state.unsettled()) == 1
+
+
+async def test_settlement_sell_seen_failed_then_partial_history_books_all_seen_as_gone(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "none", 0, 0, 0, 0, reason="settlement_failed", recheck=True, sawFailed=True, seenShares=B)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    po = h.state.pending_orders()
+    assert po[0].get("sawFailed") is True and po[0].get("seenShares") == str(B)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=1_960_000, orderIds=["s1"])  # only 4, CONFIRMED
+    h.ex.sell_result = filled("s2")
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001") is None
+    assert len(h.ex.sells) == 1  # nothing re-sold
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["side"] == "sell" and u[0]["shares"] == str(B) and u[0]["toldShares"] == "0"
+
+
+async def test_settlement_partial_buy_keeps_the_rest_of_its_reservation(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.reserved_usdc() == COST - 2_040_000  # 19 × 0.51 reserved, 4 × 0.51 booked
+    h.ex.late_fill = confirmed_fill(4_000_000, 2_040_000)
+    h.clock["t"] = NOW + 24 * 3600_000 + 60_000
+    await h.engine.tick()
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["expired"] is True  # a day on: still held, for the operator
+    assert h.state.reserved_usdc() == COST - 2_040_000
+    await h.engine.release_settlement(u[0]["key"], 4_000_000)
+    assert h.state.unsettled() == []
+    assert h.state.reserved_usdc() == 0
+
+
+async def test_settlement_exit_waits_while_its_last_sell_is_settling(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 10_000_000, 10_000_000 * limit // 1_000_000, 0, 10_000_000, unconfirmed=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert h.state.position(T1, "1001")["shares"] == "9000000"
+    h.ex.sell_result = filled("s2")
+    h.ex.raw_fill = True
+    h.ex.late_fill = TradeFill(shares=10_000_000, usdc=4_900_000, orderIds=["s1"])  # MATCHED
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert len(h.ex.sells) == 1  # still settling: no second SELL
+    h.ex.late_fill = confirmed_fill(10_000_000, 4_900_000)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert [x[1] for x in h.ex.sells] == [19_000_000, 9_000_000]
+
+
+async def test_settlement_watch_remembers_the_most_it_saw(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=2_040_000, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0),
+                               failedShares=6_000_000, failedUsdc=3_060_000)
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.unsettled()[0]["observedShares"] == "10000000"
+    h.ex.late_fill = confirmed_fill(4_000_000, 2_040_000)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert "settlement_confirmed" not in h.kinds()
+    assert len(h.state.unsettled()) == 1
+
+
+async def test_settlement_total_unknown_needs_the_whole_order(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, totalUnknown=True)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = confirmed_fill(B, COST)  # all 19 the order asked for
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.unsettled() == []
+    assert h.last()["decision"] == "settlement_confirmed"
+
+
+async def test_settlement_total_unknown_part_stays_held_for_the_operator(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 4_000_000, 2_040_000, 0, 4_000_000, unconfirmed=True, totalUnknown=True)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = confirmed_fill(4_000_000, 2_040_000)  # 4 of 19: the rest may simply not show yet
+    h.clock["t"] = NOW + 6 * 60_000
+    await h.engine.tick()
+    assert len(h.state.unsettled()) == 1
+    assert "settlement_confirmed" not in h.kinds()
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    assert h.state.unsettled()[0]["expired"] is True
+
+
+async def test_settlement_buy_released_with_fewer_takes_the_rest_off(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=2_040_000, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0),
+                               failedShares=15_000_000, failedUsdc=7_650_000)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    with pytest.raises(RuntimeError, match="seen CONFIRMED"):  # $2.04 was
+        await h.engine.release_settlement(h.state.unsettled()[0]["key"], 4_000_000, 0)
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], 4_000_000, 2_040_000)
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("4000000", "2040000")
+
+
+async def test_settlement_other_targets_buy_booked_short_is_not_ours(tmp_path):
+    h = H(tmp_path, LIVE, targets=[T1, T2])
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(entityId=T2), WS)  # T2: 4 booked of a 19-share order
+    h.ex.buy_result = filled("o9")
+    await h.engine.on_fill(fill(entityId=T1), WS)  # T1: 19, settled
+    h.ex.balance = 38_000_000  # T1's 19 + all 19 of T2's order
+    await h.engine.on_fill(fill(entityId=T1, side="SELL"), WS)
+    assert [x[1] for x in h.ex.sells] == [19_000_000]  # T1's own 19, not 34
+
+
+async def test_settlement_release_same_shares_other_price(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.raw_fill = True
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"])  # MATCHED for a day
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    day = datetime.fromtimestamp(h.clock["t"] / 1000, timezone.utc)
+    spent = h.state.spent_today(day)
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match=r"could cost at most \$9\.70"):  # 19 at the 0.51 limit
+        await h.engine.release_settlement(key, B, COST * 100)
+    await h.engine.release_settlement(key, B, COST - 1_000_000)
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == (str(B), str(COST - 1_000_000))
+    assert h.state.spent_today(day) - spent == 0  # the spend never goes back down
+
+
+async def test_settlement_other_targets_pending_buy_is_not_ours(tmp_path):
+    h = H(tmp_path, LIVE, targets=[T1, T2])
+    await h.engine.on_fill(fill(entityId=T1), WS)
+    await h.engine.on_fill(fill(entityId=T1), WS)  # T1: 38 on the books
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o2", "none", 0, 0, 0, 0, reason="settlement_failed", recheck=True, sawFailed=True)
+    await h.engine.on_fill(fill(entityId=T2), WS)  # T2's order: seen FAILED, still open
+    h.ex.balance = 38_000_000  # 19 of them are T2's: its order has turned CONFIRMED on chain already
+    await h.engine.on_fill(fill(entityId=T1, side="SELL"), WS)
+    assert [x[1] for x in h.ex.sells] == [19_000_000]
+
+
+async def test_settlement_buy_confirmed_cheaper_moves_cost_down(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = confirmed_fill(10_000_000, 1_500_000)  # more shares, for less money
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("10000000", "1500000")
+
+
+async def test_settlement_exit_waits_for_another_targets_buy(tmp_path):
+    h = H(tmp_path, LIVE, targets=[T1, T2])
+    await h.engine.on_fill(fill(entityId=T2), WS)  # T2: 19, settled
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(entityId=T1), WS)  # T1: 19 booked, not in the wallet yet
+    h.ex.balance = 19_000_000  # only T2's
+    h.ex.raw_fill = True
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"])  # T1's still MATCHED
+    await h.engine.on_fill(fill(entityId=T2, side="SELL"), WS)
+    for _ in range(8):
+        h.clock["t"] += 3 * 60_000
+        await h.engine.tick()
+    assert "exit_retry_other_buy_settling" in h.kinds()
+    assert "exit_blocked_reconcile" not in h.kinds()
+    assert any(e["target"] == T2 for e in h.state.pending_exits())
+
+
+async def test_settlement_resolved_market_takes_watches_without_a_position(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.sell_result = unconfirmed("s1")
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert h.state.positions() == []
+    h.ex.market_ = Market("CID", "Will it?", True, True, True, "2026-12-31T00:00:00Z", [Token("1001", "Yes")])
+    await h.engine.sweep_settled()
+    # still watched — a SELL that fails leaves the winning shares in the wallet — but no exit is left waiting on it
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["side"] == "sell" and u[0]["marketClosed"] is True
+    assert h.state.pending_exits() == []
+
+
+async def test_settlement_sell_usdc_difference_is_reported_and_holds_nothing_up(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 10_000_000, 4_900_000, 0, 10_000_000, unconfirmed=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.sell_result = filled("s2")
+    h.ex.late_fill = confirmed_fill(10_000_000, 4_400_000)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    d = next(x for x in h.decisions() if x["decision"] == "settlement_confirmed")
+    assert (d["bookedUsdc"], d["confirmedUsdc"]) == ("$4.90", "$4.40")
+    assert [x[1] for x in h.ex.sells] == [19_000_000, 9_000_000]
+
+
+async def test_settlement_buy_that_cost_more_counts_the_difference(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    day = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    before = h.state.spent_today(day)
+    h.ex.late_fill = confirmed_fill(B, COST + 190_000)
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.last()["decision"] == "settlement_confirmed" and h.last()["confirmedUsdc"] == "$9.88"
+    assert h.state.spent_today(day) - before == 190_000
+
+
+async def test_settlement_other_targets_unsettled_sale_is_not_ours(tmp_path):
+    h = H(tmp_path, LIVE, targets=[T1, T2])
+    await h.engine.on_fill(fill(entityId=T1), WS)  # T1: 19, settled
+    await h.engine.on_fill(fill(entityId=T2), WS)  # T2: 19 booked …
+    h.ex.sell_result = unconfirmed("s1")
+    await h.engine.on_fill(fill(entityId=T1, side="SELL"), WS)  # T1 sells its 19: matched, not settled
+    h.ex.balance = 19_000_000  # … but only T1's 19 are in the wallet (T2's never arrived)
+    h.ex.sell_result = filled("s2")
+    await h.engine.on_fill(fill(entityId=T2, side="SELL"), WS)
+    assert len(h.ex.sells) == 1  # T1's 19 are not T2's to sell
+    assert "exit_retry_other_sale_settling" in h.kinds()
+    # T2's exit waits, not given up — and T1's stays until its own SELL has settled
+    assert sorted(e["target"] for e in h.state.pending_exits()) == sorted([T1, T2])
+
+
+async def test_settlement_only_an_expired_sell_is_released_and_extra_sold_comes_off(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    with pytest.raises(RuntimeError, match="only a fill unsettled"):
+        await h.engine.release_settlement(h.state.unsettled()[0]["key"], 0)  # still being looked up
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.clock["t"] += 1_000
+    await h.engine.tick()  # settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 4_000_000, 1_960_000, 0, 4_000_000, unconfirmed=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match="only a fill unsettled"):
+        await h.engine.release_settlement(key, 0)  # still being looked up
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=1_960_000, orderIds=["s1"], confirmed=Settled(4_000_000, 1_960_000, 0),
+                               failedShares=6_000_000, failedUsdc=2_940_000)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()  # a day later: 6 still FAILED
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["key"] == key and u[0]["expired"] is True
+    assert h.state.position(T1, "1001")["shares"] == "15000000"
+    with pytest.raises(RuntimeError, match="cannot have settled"):
+        await h.engine.release_settlement(key, 100_000_000)
+    with pytest.raises(RuntimeError, match="seen CONFIRMED"):  # 4 were
+        await h.engine.release_settlement(key, 1_000_000)
+    assert len(h.state.unsettled()) == 1
+    await h.engine.release_settlement(key, 10_000_000)  # it really sold 10
+    assert h.state.position(T1, "1001")["shares"] == "9000000"
+    assert h.state.unsettled() == []
+
+
+async def test_settlement_booked_buy_settling_keeps_the_exit_alive(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.balance = 0  # not in the wallet yet
+    h.ex.raw_fill = True
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"])  # MATCHED
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    for _ in range(8):  # well past the low-balance limit
+        h.clock["t"] += 3 * 60_000
+        await h.engine.tick()
+    assert h.state.position(T1, "1001")["shares"] == str(B)
+    assert len(h.state.pending_exits()) == 1
+    assert "exit_no_balance" not in h.kinds()
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.ex.balance = B
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    assert [x[1] for x in h.ex.sells] == [B]
+
+
+async def test_settlement_failed_for_a_day_goes_to_the_operator(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = none_failed
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = failed_fill(B)
+    h.clock["t"] = NOW + 24 * 3600_000 + 60_000
+    await h.engine.tick()
+    po = h.state.pending_orders()
+    assert len(po) == 1 and "FAILED to settle" in po[0]["needsReconcile"]
+
+
+async def test_settlement_partial_history_waits_inside_the_grace_period(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    u = h.state.unsettled()
+    assert u[0]["shares"] == "4000000" and u[0]["toldShares"] == str(B)
+    h.ex.late_fill = confirmed_fill(4_000_000, 2_040_000)
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert len(h.state.unsettled()) == 1  # 4 seen, 19 said: wait
+    day = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    spent = h.state.spent_today(day)
+    h.ex.late_fill = confirmed_fill(B, COST)  # the rest shows up, CONFIRMED (final): the books follow it up
+    h.clock["t"] = NOW + 5 * 60_000 + 1
+    await h.engine.tick()
+    m = next(d for d in h.decisions() if d["decision"] == "settlement_booked_more")
+    assert (m["booked"], m["confirmed"]) == (4, 19)
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"], p["buyCount"]) == (str(B), str(COST), 1)
+    assert h.state.spent_today(day) - spent == COST - 2_040_000
+    assert h.state.unsettled() == []
+    assert h.state.reserved_usdc() == 0
+
+
+async def test_settlement_sell_confirmed_more_takes_the_rest_off(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 4_000_000, 1_960_000, 0, 4_000_000, unconfirmed=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert h.state.position(T1, "1001")["shares"] == "15000000"
+    h.ex.late_fill = confirmed_fill(10_000_000, 4_900_000)
+    h.ex.sell_result = filled("s2")
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert "settlement_booked_more" in h.kinds()
+    assert h.state.unsettled() == []
+    assert [x[1] for x in h.ex.sells] == [19_000_000, 9_000_000]  # the exit sells what is really left
+
+
+async def test_settlement_order_seen_matched_is_not_the_operators_yet(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "none", 0, 0, 0, 0, reason="settlement_failed", recheck=True, sawFailed=True)
+    await h.engine.on_fill(fill(), WS)
+    key = h.state.pending_orders()[0]["key"]
+    with pytest.raises(RuntimeError, match="still being followed"):
+        await h.engine.reconcile(key, None)
+    h.ex.late_fill = failed_fill(B)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()  # a day on: handed over
+    await h.engine.reconcile(key, None)
+    assert h.state.pending_orders() == []
+
+
+async def test_settlement_legacy_gateway_partial_is_booked_without_watch(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.sell_result = killed("s9")
+    await h.engine.on_fill(fill(side="SELL"), WS)
+
+    async def legacy(*a, **k):
+        return TradeFill(shares=4_000_000, usdc=1_960_000, orderIds=["s9"])
+    h.ex.fills_of = legacy
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["shares"] == "15000000"
+    assert h.state.unsettled() == []
+
+
+async def test_settlement_gateway_without_settlement_is_read_as_settled(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = killed("o9")
+
+    async def legacy(*a, **k):
+        return TradeFill(shares=B, usdc=COST, orderIds=["o9"])  # no `confirmed`: written before 1.1.0
+    await h.engine.on_fill(fill(), WS)
+    h.ex.fills_of = legacy
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["shares"] == str(B)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.unsettled() == []
+
+
+async def test_settlement_daily_spend_counts_each_order_once(tmp_path):
+    h = H(tmp_path, LIVE)
+    day = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    before = h.state.spent_today(day)
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)  # 4 booked for $2.04
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"], confirmed=Settled(10_000_000, 1_500_000, 0))
+    h.clock["t"] += 1_000
+    await h.engine.tick()  # 10 CONFIRMED for less: nothing more spent
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.clock["t"] += 60_000
+    await h.engine.tick()  # all 19 for $9.69
+    assert h.state.spent_today(day) - before == COST
+
+
+async def test_settlement_sell_a_rounding_less_leaves_the_crumb_off(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 19_000_000, 9_310_000, 0, 19_000_000, unconfirmed=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = confirmed_fill(18_995_000, 9_307_550)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert "settlement_confirmed" in h.kinds()
+    assert h.state.positions() == []
+
+
+async def test_settlement_signed_order_smaller_than_asked_is_its_size(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 18_990_000, 9_305_100, 0, 18_990_000, unconfirmed=True, totalUnknown=True,
+                                                          sentShares=18_990_000)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert h.state.unsettled()[0]["askedShares"] == "18990000"
+    h.ex.late_fill = confirmed_fill(18_990_000, 9_305_100)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert "settlement_confirmed" in h.kinds()  # the whole signed order CONFIRMED
+
+
+async def test_settlement_failed_crumb_is_not_rounded_away(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"], confirmed=Settled(B, COST, 0), failedShares=9_000, failedUsdc=4_590)
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    h.ex.late_fill = confirmed_fill(B, COST)  # the FAILED crumb is gone from the next lookup
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert "settlement_confirmed" not in h.kinds()
+    assert h.state.unsettled()[0]["observedShares"] == str(B + 9_000)
+
+
+async def test_settlement_pending_history_carries_into_the_watch(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "none", 0, 0, 0, 0, reason="settlement_failed", recheck=True, sawFailed=True, toldShares=B)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = failed_fill(B + 9_000)
+    h.clock["t"] += 60_000
+    await h.engine.tick()  # all FAILED: 19.009 seen
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()  # 19 CONFIRMED: booked late
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    assert h.state.unsettled()[0]["observedShares"] == str(B + 9_000)
+    assert "settlement_confirmed" not in h.kinds()
+
+
+async def test_settlement_after_failed_only_confirmed_is_booked(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "none", 0, 0, 0, 0, reason="settlement_failed", recheck=True, sawFailed=True, observedShares=B)
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.pending_orders()[0]["observedShares"] == str(B)
+    h.ex.raw_fill = True
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"])  # MATCHED again
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001") is None
+    assert len(h.state.pending_orders()) == 1
+    h.ex.raw_fill = False
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["shares"] == str(B)
+
+
+async def test_settlement_empty_lookup_does_not_mark_matched_order_failed(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "none", 0, 0, 0, 0, reason="matched_amount_unknown", recheck=True, sawMatched=True)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.raw_fill = True
+    h.clock["t"] += 60_000
+    await h.engine.tick()  # empty history
+    assert not h.state.pending_orders()[0].get("sawFailed")
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"])  # MATCHED
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["shares"] == str(B)
+
+
+async def test_settlement_after_failed_buy_books_only_confirmed(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "none", 0, 0, 0, 0, reason="settlement_failed", recheck=True, sawFailed=True)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0))  # 4 CONFIRMED, 15 MATCHED
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["shares"] == "4000000"
+    h.ex.late_fill = confirmed_fill(B, COST)
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["shares"] == str(B)
+
+
+async def test_settlement_other_targets_sale_being_checked_keeps_exit_alive(tmp_path):
+    h = H(tmp_path, LIVE, targets=[T1, T2])
+    await h.engine.on_fill(fill(entityId=T1), WS)  # T1: 19
+    await h.engine.on_fill(fill(entityId=T2), WS)  # T2: 19
+    h.state.add_unsettled({"key": "kA", "side": "sell", "orderId": "sA", "target": T1, "tokenId": "1001", "conditionId": "CID", "sinceMs": NOW,
+                           "shares": "4000000", "netShares": "4000000", "usdc": "1960000", "toldShares": "0", "confirmedShares": "4000000",
+                           "totalUnknown": True, "askedShares": "19000000", "bookedAt": NOW, "attempts": 0, "nextAt": NOW + 3600_000})
+    h.ex.balance = 19_000_000  # T1's books still say 19 though it sold more: T2 reads 0
+    await h.engine.on_fill(fill(entityId=T2, side="SELL"), WS)
+    for _ in range(8):
+        h.clock["t"] += 3 * 60_000
+        await h.engine.tick()
+    assert "exit_blocked_reconcile" not in h.kinds()
+    assert any(e["target"] == T2 for e in h.state.pending_exits())
+
+
+async def test_settlement_lookups_per_tick_are_capped(tmp_path):
+    h = H(tmp_path, LIVE)
+    for i in range(7):
+        h.state.add_unsettled({"key": f"k{i}", "side": "buy", "orderId": f"o{i}", "target": T1, "tokenId": "1001", "conditionId": "CID", "sinceMs": NOW,
+                               "shares": "1000000", "netShares": "1000000", "usdc": "500000", "toldShares": "0", "bookedAt": NOW, "attempts": 0, "nextAt": NOW - i})
+    h.clock["t"] = NOW + 1
+    await h.engine.tick()
+    assert h.ex.fills_calls == ["o6", "o5", "o4", "o3", "o2"]
+
+
+async def test_settlement_lookups_failing_past_grace_are_reported(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")
+    await h.engine.on_fill(fill(), WS)
+
+    async def down(*a, **k):
+        raise RuntimeError("CLOB down")
+    h.ex.fills_of = down
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert "settlement_unverified_yet" not in h.kinds()
+    h.clock["t"] = NOW + 5 * 60_000 + 1
+    await h.engine.tick()
+    h.clock["t"] += 20 * 60_000
+    await h.engine.tick()
+    assert h.kinds().count("settlement_unverified_yet") == 1
+    assert len(h.state.unsettled()) == 1

@@ -12,7 +12,7 @@ import dataclasses
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -74,10 +74,37 @@ class OrderOutcome:
     netShares: int = 0  # BUY fees are taken in shares; this is what actually lands in the wallet
     reason: Optional[str] = None
     recheck: bool = False  # "killed" responses have carried real partial fills — re-check later
+    # filled, but not every trade behind it is CONFIRMED on chain yet (or it was read from the order response alone):
+    # the match is booked at once; settlement follows and can still fail
+    unconfirmed: bool = False
+    toldShares: int = 0  # filled: the most shares seen matched — the response's own figure, or the first lookup's (FAILED included)
+    # filled: the shares the first lookup showed matched (FAILED included) — exact history, not a figure to round
+    observedShares: int = 0
+    # filled: what the first lookup showed CONFIRMED — (gross shares, net of fee shares, usdc)
+    confirmed: Optional[tuple[int, int, int]] = None
+    # filled: the response gave no figures, so nothing says how much matched in all — the history may still be short
+    totalUnknown: bool = False
+    # none: its trades were seen FAILED — they may still turn CONFIRMED, so the order must not be given up as unfilled
+    sawFailed: bool = False
+    seenShares: int = 0  # none: the most shares seen matched for it (FAILED ones and the response's own figure included)
+    # none: the response said it matched but not how much — an empty lookup must not give the order up
+    sawMatched: bool = False
+    # the shares the signed order really carries, when the SDK's rounding made them fewer than asked
+    sentShares: Optional[int] = None
+    # filled SELL: (shares, usdc) actually seen filled, when the books take off more (see bookable) — what a caller is shown
+    observed: Optional[tuple[int, int]] = None
+
+
+@dataclass
+class Settled:
+    shares: int = 0
+    usdc: int = 0
+    feeShares: int = 0
 
 
 @dataclass
 class TradeFill:
+    # every trade that has not FAILED (matched or confirmed)
     shares: int = 0
     usdc: int = 0
     feeUsdc: int = 0
@@ -87,6 +114,13 @@ class TradeFill:
     # that are consistent with what we sent — [{"orderId", "shares", "usdc"}]. Never booked automatically: any of them
     # could be a manual trade or another target's order; they are shown to the operator to reconcile.
     candidates: Optional[list[dict[str, Any]]] = None
+    # (added in 1.1.0, after the fields above so positional callers keep working)
+    # the CONFIRMED part of the above: what settled on chain for good. None = the gateway does not say (one written before
+    # 1.1.0): the engine then reads all of it as settled, as before
+    confirmed: Optional[Settled] = None
+    # shares (and their USDC) in trades whose settlement FAILED — not counted above, but a FAILED can still turn CONFIRMED
+    failedShares: int = 0
+    failedUsdc: int = 0
 
 
 @dataclass
@@ -211,10 +245,38 @@ def order_asset(token_id: str, v2: Optional[bool] = None) -> dict[str, str]:
     return {"position_id": token_id} if v2 else {"token_id": token_id}
 
 
+# when Polymarket starts accepting only the maximum pUSD allowance (2026-12-29, 10:00 ET), ms epoch
+MAX_ALLOWANCE_FROM = 1798556400000
+
+# the maximum ERC-20 allowance (2^256 − 1), as `approve(spender, type(uint256).max)` sets it
+MAX_ALLOWANCE = 2**256 - 1
+
+
+def approval_state(v: int) -> str:
+    """One pUSD approval: "approved" (the maximum), "partial" or "zero". From 2026-12-29 Polymarket accepts only the
+    maximum: an order from a wallet with any smaller allowance is rejected for insufficient allowance, even when the
+    allowance covers it."""
+    return "approved" if v >= MAX_ALLOWANCE else "partial" if v > 0 else "zero"
+
+
 def exchange_v3_approval(allowances: dict[str, int]) -> str:
-    """The pUSD approval the CLOB reports for ExchangeV3: "approved", "zero", or "missing" (ExchangeV3 not listed)."""
+    """The pUSD approval the CLOB reports for ExchangeV3: "approved", "partial", "zero", or "missing" (not listed)."""
     hit = next((v for k, v in allowances.items() if k.lower() == EXCHANGE_V3.lower()), None)
-    return "missing" if hit is None else "approved" if hit > 0 else "zero"
+    return "missing" if hit is None else approval_state(hit)
+
+
+def trade_settlement(status: Any) -> str:
+    """A trade's settlement, from its `status`. Polymarket books a match before it settles: MATCHED, then CONFIRMED or
+    FAILED (MINED/RETRYING on older engines), and a FAILED can still be followed by CONFIRMED — only CONFIRMED is final.
+    Shared rule with the Node bot (testdata/trade-status.json)."""
+    s = str(status if status is not None else "").strip().upper()
+    if s.startswith("TRADE_STATUS_"):
+        s = s[len("TRADE_STATUS_"):]
+    if s == "CONFIRMED":
+        return "confirmed"
+    if s == "FAILED":
+        return "failed"
+    return "pending"  # MATCHED, MINED, RETRYING, missing or new: not settled yet
 
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -423,7 +485,7 @@ class PolymarketGateway:
             signed = await asyncio.to_thread(clob.create_order, OrderArgs(**order_asset(token_id, v2), price=from_micro(price), size=from_micro(size), side="BUY"))
         except Exception as e:
             return self._failed(f"sign_error: {e}"[:300])  # nothing left this machine
-        return await self._post(clob, signed, OrderType.FOK, "buy", condition_id, since, size, price)
+        return await self._post(clob, signed, OrderType.FOK, "buy", condition_id, since, size, price, asked=shares)
 
     async def sell_fak(self, token_id: str, condition_id: str, limit: int, shares: int, v2: Optional[bool] = None) -> OrderOutcome:
         """SELL up to `shares`, taking whatever crosses at `limit` or better, cancelling the rest (FAK)."""
@@ -440,10 +502,17 @@ class PolymarketGateway:
             signed = await asyncio.to_thread(clob.create_market_order, args, None)
         except Exception as e:
             return self._failed(f"sign_error: {e}"[:300])
-        return await self._post(clob, signed, OrderType.FAK, "sell", condition_id, since, size, price)
+        return await self._post(clob, signed, OrderType.FAK, "sell", condition_id, since, size, price, asked=shares)
 
-    async def _post(self, clob: Any, signed: Any, order_type: Any, side: str, condition_id: str, since: float, size: int, price: int) -> OrderOutcome:
-        """Once an order has left, only a definitive answer settles it (see classify_post)."""
+    async def _post(self, clob: Any, signed: Any, order_type: Any, side: str, condition_id: str, since: float, size: int, price: int,
+                    asked: Optional[int] = None) -> OrderOutcome:
+        """Once an order has left, only a definitive answer settles it (see classify_post). The outcome carries the size as
+        signed when rounding (ours before signing, or the SDK's) made it smaller than `asked`."""
+        sent = signed_shares(signed, side) or size
+        out = await self._post_signed(clob, signed, order_type, side, condition_id, since, sent, price)
+        return replace(out, sentShares=sent) if sent < (asked if asked is not None else size) else out
+
+    async def _post_signed(self, clob: Any, signed: Any, order_type: Any, side: str, condition_id: str, since: float, size: int, price: int) -> OrderOutcome:
         try:
             resp = await asyncio.to_thread(clob.post_order, signed, order_type)
             http: Optional[int] = 200
@@ -478,21 +547,45 @@ class PolymarketGateway:
             fill = await self.fills_of(order_id, condition_id, since)
         except Exception:
             fill = None
-        if fill is None or fill.shares == 0:
-            # trade history can lag the match; take the response's own amounts
-            try:
-                making = float(resp.get("makingAmount") or 0)
-                taking = float(resp.get("takingAmount") or 0)
-            except (TypeError, ValueError):
-                making = taking = 0.0
-            if making > 0 and taking > 0:
-                fill = TradeFill(shares=to_micro(taking if side == "buy" else making), usdc=to_micro(making if side == "buy" else taking), orderIds=[order_id])
+        # the response's own amounts: what the match says, before the history shows it
+        try:
+            making = float(resp.get("makingAmount") or 0)
+            taking = float(resp.get("takingAmount") or 0)
+        except (TypeError, ValueError):
+            making = taking = 0.0
+        told = to_micro(taking if side == "buy" else making) if making > 0 and taking > 0 else 0
+        if fill is not None and fill.shares == 0 and fill.failedShares > 0:
+            # it matched, but settlement failed on chain: no shares moved. A FAILED can still turn CONFIRMED, so the
+            # order stays open for the re-check instead of being booked from the response below.
+            return OrderOutcome(orderId=order_id, status="none", reason="settlement_failed", recheck=True, sawFailed=True,
+                                seenShares=max(told, fill.failedShares), toldShares=told, observedShares=fill.failedShares)
+        first_seen = fill.shares + fill.failedShares if fill is not None else 0
+        seen = max(told, first_seen)
+        unconfirmed = True
+        if fill is not None and fill.shares > 0:
+            # a FAILED trade beside the others can still turn CONFIRMED, and a history showing less than the response said
+            # may not show every trade yet: neither is settled — and with no figure in the response nothing says the history
+            # shows every trade yet
+            unconfirmed = told == 0 or fill.confirmed.shares < fill.shares or fill.failedShares > 0 or told > fill.shares + fill.failedShares + SHARE_SLACK
+        else:
+            # trade history can lag the match; take the response's own amounts (settlement still to be seen)
+            if told > 0:
+                fill = TradeFill(shares=told, usdc=to_micro(making if side == "buy" else taking), orderIds=[order_id])
             elif str(resp.get("status") or "").lower() == "matched":
-                fill = TradeFill(shares=asked_shares, usdc=asked_shares * asked_price // UNIT, orderIds=[order_id])
+                # matched, but no figure and no trade to read yet: how much is not known — the order stays open (a match was
+                # seen, so an empty lookup never gives it up) and is booked from the history when it shows
+                return OrderOutcome(orderId=order_id, status="none", reason="matched_amount_unknown", recheck=True, sawMatched=True)
         if fill is None or fill.shares == 0:
             return OrderOutcome(orderId=order_id, status="none", reason="no_fill_found", recheck=True)
+        seen_fill = fill
+        fill = bookable(fill, side, told)
         net = fill.shares - fill.feeShares if side == "buy" else fill.shares
-        return OrderOutcome(orderId=order_id, status="filled", shares=fill.shares, usdc=fill.usdc, feeUsdc=fill.feeUsdc, netShares=net)
+        return OrderOutcome(orderId=order_id, status="filled", shares=fill.shares, usdc=fill.usdc, feeUsdc=fill.feeUsdc, netShares=net, unconfirmed=unconfirmed,
+                            toldShares=seen if unconfirmed else 0, totalUnknown=unconfirmed and told == 0,
+                            observedShares=first_seen if unconfirmed else 0,
+                            confirmed=(fill.confirmed.shares, fill.confirmed.shares - fill.confirmed.feeShares, fill.confirmed.usdc)
+                            if unconfirmed and fill.confirmed is not None and fill.confirmed.shares > 0 else None,
+                            observed=(seen_fill.shares, seen_fill.usdc) if fill.shares != seen_fill.shares else None)
 
     async def fills_of(self, order_id: Optional[str], condition_id: str, since_ms: float, match: Optional[OrderMatch] = None) -> TradeFill:
         """Our fills for one order (see attribute_fills). The CLOB cannot filter trades by order id, so scope by
@@ -566,15 +659,55 @@ class PolymarketGateway:
             raise RuntimeError(str(r.get("errorMsg") or r.get("error")))
         return _to_micro_balance(r["balance"]) if isinstance(r, dict) and r.get("balance") else 0
 
+def signed_shares(signed: Any, side: str) -> Optional[int]:
+    """The shares a signed order really carries (the SDK may round below what it was given): a SELL gives the shares
+    (makerAmount), a BUY takes them (takerAmount), both in 1e-6. None when the signed object does not say."""
+    o = getattr(signed, "order", None) or signed
+    v = o.get("makerAmount" if side == "sell" else "takerAmount") if isinstance(o, dict) else getattr(o, "makerAmount" if side == "sell" else "takerAmount", None)
+    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+        return v
+    if isinstance(v, str) and v.isdigit() and int(v) > 0:
+        return int(v)
+    return None
+
+
+# amounts closer than this (0.01 share) are the same: the response's figures are decimals, the history's are rounded per trade
+SHARE_SLACK = 10_000
+
+
+def bookable(f: TradeFill, side: str, expected: int = 0) -> TradeFill:
+    """What to book for a fill some of whose trades FAILED (and may still settle), or whose history does not show
+    everything yet, erring on the safe side each way: a BUY books only what did not fail (no shares that may never arrive
+    are sold), a SELL books every share that may have gone as gone (none of them is offered again while the first sale may
+    still deliver them) — what the order response (or an earlier lookup) said matched included."""
+    if side == "buy":
+        return f
+    shares = f.shares + f.failedShares
+    usdc = f.usdc + f.failedUsdc
+    if expected > shares + SHARE_SLACK:
+        return replace(f, shares=expected, usdc=usdc * expected // shares if shares > 0 else usdc)
+    return f if shares == f.shares else replace(f, shares=shares, usdc=usdc)
+
+
 def _add(out: TradeFill, t: dict[str, Any]) -> None:
-    # BUY taker fees are charged in shares: size × fee_rate_bps / 10000, converted at the fill price
+    """Count one trade; a FAILED one moved nothing and only goes into failedShares."""
     size = to_micro(t["size"])
+    settlement = trade_settlement(t.get("status"))
     price = to_micro(t["price"])
+    if settlement == "failed":
+        out.failedShares += size
+        out.failedUsdc += size * price // UNIT
+        return
+    # BUY taker fees are charged in shares: size × fee_rate_bps / 10000, converted at the fill price
     fee_shares = size * int(t.get("fee_rate_bps") or 0) // 10_000
     out.shares += size
     out.usdc += size * price // UNIT
     out.feeShares += fee_shares
     out.feeUsdc += fee_shares * price // UNIT
+    if settlement == "confirmed":
+        out.confirmed.shares += size
+        out.confirmed.usdc += size * price // UNIT
+        out.confirmed.feeShares += fee_shares
 
 
 def attribute_fills(trades: list[dict[str, Any]], order_id: Optional[str], since_ms: float, match: Optional[OrderMatch] = None) -> TradeFill:
@@ -587,7 +720,7 @@ def attribute_fills(trades: list[dict[str, Any]], order_id: Optional[str], since
     so only a human can say which one it was.
     """
     if order_id:
-        out = TradeFill()
+        out = TradeFill(confirmed=Settled())
         oid = order_id.lower()
         for t in trades:
             if str(t.get("taker_order_id") or "").lower() == oid:
@@ -611,13 +744,17 @@ def attribute_fills(trades: list[dict[str, Any]], order_id: Optional[str], since
         by_order.setdefault(taker, []).append(t)
     candidates: list[dict[str, Any]] = []
     for oid, ts in by_order.items():
-        out = TradeFill()
+        # every trade counts here, FAILED ones too: a FAILED can still turn CONFIRMED, and only a human can say whether
+        # the order is ours — a candidate keeps the order (and its reservation) open for them
+        shares = usdc = 0
         within = True
         for t in ts:
             px = to_micro(t["price"])
             if (px > match.limit) if match.side == "buy" else (px < match.limit):
                 within = False
-            _add(out, t)
-        if within and out.shares <= match.shares:
-            candidates.append({"orderId": oid, "shares": out.shares, "usdc": out.usdc})
+            size = to_micro(t["size"])
+            shares += size
+            usdc += size * px // UNIT
+        if within and shares <= match.shares:
+            candidates.append({"orderId": oid, "shares": shares, "usdc": usdc})
     return TradeFill(candidates=candidates)

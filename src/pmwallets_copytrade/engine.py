@@ -20,7 +20,7 @@ from .config import Config, TargetConfig
 from dataclasses import replace
 from .filters import book_gate, market_gate, slippage_gate
 from .log import Logger
-from .polymarket import Book, Market, OrderMatch, OrderOutcome, TradeFill, id_kind, market_protocol
+from .polymarket import SHARE_SLACK, Book, Market, OrderMatch, OrderOutcome, Settled, TradeFill, bookable, id_kind, market_protocol
 from .state import BotState
 from .units import UNIT, clamp_limit, fmt_usd, from_micro, js_num, parse_fill_ts, round_buy_shares, to_micro
 
@@ -34,6 +34,26 @@ BALANCE_CONFIRM_ATTEMPTS = 5
 BALANCE_CONFIRM_MS = 10 * 60_000
 # an order that cannot be looked up for a day is surrendered to the operator
 RECHECK_GIVE_UP_MS = 24 * 3600_000
+# a booked fill not CONFIRMED as booked this long after it was booked: the operator is told
+SETTLE_GRACE_MS = 5 * 60_000
+CENT = 10_000
+# settlement lookups per tick: the rest wait for the next one
+SETTLE_LOOKUPS_PER_TICK = 5
+
+
+def _with_settlement(f: TradeFill) -> TradeFill:
+    """a gateway's fills with settlement filled in: one that reports none is read as before 1.1.0 (all of it settled)"""
+    return f if f.confirmed is not None else replace(f, confirmed=Settled(f.shares, f.usdc, f.feeShares))
+
+
+def _settle_advice(side: str) -> str:
+    """what the operator should do about a fill that did not settle as booked"""
+    if side == "buy":
+        return ("the books carry this BUY as booked and are not changed (a FAILED can still settle), and its reservation stays held: "
+                "check on polymarket.com how many shares arrived; once it is still unsettled after a day, run "
+                "`reconcile <key> --release --settled <shares that arrived> [--usdc <total paid>]`")
+    return ("the books took these shares off and are not changed (a FAILED can still settle): check the order and the wallet on polymarket.com. "
+            "Sell by hand only once this SELL can no longer deliver them, and only shares no other followed trader holds in this token")
 
 
 class Exchange(Protocol):
@@ -292,7 +312,11 @@ class CopyEngine:
         if state.has_unknown_reservation():
             return self._decide(base, "skipped_reconcile_required")
         # an order still being confirmed on this outcome counts as open: buying again could double up
-        if any(p["target"] == target and p["tokenId"] == fill["tokenId"] and p["side"] == "buy" for p in state.pending_orders()):
+        # — and so does a booked BUY still being settled once its position is gone (an exit sold it): shares it may yet bring
+        # must not land on top of a new buy (a held position adds normally: that is what DCA is). Nor does a new position open
+        # while the SELL that closed the last one is settling: its exit is still open and would sell it.
+        if any(p["target"] == target and p["tokenId"] == fill["tokenId"] and p["side"] == "buy" for p in state.pending_orders()) \
+                or (not held and any(u["target"] == target and u["tokenId"] == fill["tokenId"] for u in state.unsettled())):
             return self._decide(base, "skipped_order_unconfirmed")
         # the caps count unconfirmed BUYs too: each may turn out filled, and all of them together must still fit
         # inside the limits the user set
@@ -360,33 +384,114 @@ class CopyEngine:
     def _after_order(self, key: str, r: OrderOutcome, base: dict[str, Any], extra: dict[str, Any]) -> None:
         """Book what an order did, or leave its pending record for tick() to resolve."""
         state = self.state
-        p = next((x for x in state.pending_orders() if x["key"] == key), None)
-        if p is None:
+        found = next((x for x in state.pending_orders() if x["key"] == key), None)
+        if found is None:
             return
-        if r.status == "filled":
+        # the signed order carries fewer shares than asked (SDK rounding): that is the order's size from here on
+        if r.sentShares is not None and r.sentShares < int(found.get("shares") or 0):
+            state.update_pending_order(key, shares=str(r.sentShares))
+        p = next(x for x in state.pending_orders() if x["key"] == key)
+        if r.status == "filled" and not (r.unconfirmed and not r.orderId):
             state.remove_pending_order(key)
             self._book(p, TradeFill(shares=r.shares, usdc=r.usdc, feeUsdc=r.feeUsdc, feeShares=r.shares - r.netShares, orderIds=[r.orderId]))
+            if r.unconfirmed:
+                self._watch_settlement(p, r.orderId, r.shares, r.netShares, r.usdc, r.toldShares, r.totalUnknown, r.observedShares, r.confirmed)
+            # what was seen filled is logged; a SELL's books may take off more (shares that may still go: see bookable)
+            seen_shares, seen_usdc = r.observed if r.observed is not None else (r.shares, r.usdc)
             self._record({**base, "decision": "bought" if p["side"] == "buy" else "sold", "orderId": r.orderId,
-                          "shares": from_micro(r.netShares if p["side"] == "buy" else r.shares), "usdc": fmt_usd(r.usdc),
-                          "fee": fmt_usd(r.feeUsdc), "avg": _avg(r), **extra})
+                          "shares": from_micro(r.netShares if p["side"] == "buy" else seen_shares), "usdc": fmt_usd(seen_usdc),
+                          "fee": fmt_usd(r.feeUsdc), "avg": (seen_usdc * UNIT // seen_shares) / 1e6 if seen_shares > 0 else None,
+                          **({"bookedOff": from_micro(r.shares)} if r.observed is not None else {}),
+                          **({"settlement": "pending"} if r.unconfirmed else {}), **extra})
             return
+        # filled but not settled, and no order id to watch it by: it stays open — the id-less path hands it to the operator
         if r.status == "failed":
             state.remove_pending_order(key)
             self._record({**base, "decision": "buy_rejected" if p["side"] == "buy" else "sell_rejected", "reason": r.reason})
             return
         # none / unknown: it may still have filled — keep the record, tick() will find out
-        state.update_pending_order(key, orderId=r.orderId or None)
+        # (a fill reported without an order id is evidence of a match: the order is never given up as unfilled, only handed
+        # to the operator)
+        state.update_pending_order(key, orderId=r.orderId or None, **({"sawFailed": True} if r.sawFailed else {}),
+                                   **({"sawMatched": True} if r.status == "filled" or r.sawMatched else {}),
+                                   **({"toldShares": str(r.toldShares)} if r.status == "none" and r.toldShares else {}),
+                                   **({"seenShares": str(r.seenShares)} if r.seenShares else {}),
+                                   **({"observedShares": str(r.observedShares)} if r.status == "none" and r.observedShares else {}))
         self._record({**base, "decision": "buy_unconfirmed" if p["side"] == "buy" else "sell_unconfirmed", "orderId": r.orderId or None, "reason": r.reason},
                      "warn" if r.status == "unknown" else "info")
 
+    def _settling_sell(self, target: str, token_id: str) -> bool:
+        """a SELL on this outcome still being settled (not expired: an expired one waits for the operator's release)"""
+        return any(u["side"] == "sell" and u["target"] == target and u["tokenId"] == token_id and not u.get("expired")
+                   for u in self.state.unsettled())
+
     def _pending_buy(self, target: str, token_id: str) -> bool:
-        return any(p["side"] == "buy" and p["target"] == target and p["tokenId"] == token_id for p in self.state.pending_orders())
+        """A BUY on this outcome that may still change what we hold: an order not confirmed yet, or a booked fill whose
+        settlement is still being checked (its shares may not be in the wallet yet)."""
+        return any(p["side"] == "buy" and p["target"] == target and p["tokenId"] == token_id for p in self.state.pending_orders()) \
+            or any(u["side"] == "buy" and u["target"] == target and u["tokenId"] == token_id and not u.get("marketClosed") for u in self.state.unsettled())
 
     def _needs_reconcile(self, p: dict[str, Any], reason: str) -> None:
         """Hand an order to a human. It stays pending — reservation and all — until reconcile()."""
         self.state.update_pending_order(p["key"], needsReconcile=reason)
         self._record({"eventId": f"recheck:{p['key']}", "target": p["target"], "decision": "order_needs_reconcile", "side": p["side"],
                       "orderId": p["orderId"], "tokenId": p["tokenId"], "key": p["key"], "reason": reason}, "error")
+
+    async def release_settlement(self, key: str, settled: int, paid_usdc: Optional[int] = None) -> None:
+        """The operator's word on an expired watch (only those: one still being looked up is not theirs to end): `settled`
+        = the shares this order really settled, read off polymarket.com (a BUY: the shares that arrived, fees taken). A SELL that delivered more than was booked takes the
+        rest off the position (less was already off the books; what is left in the wallet is sold by hand); a BUY's position
+        moves to what it really got, for `paid_usdc` (required when it differs). Its protection ends."""
+
+        async def run() -> None:
+            w = next((x for x in self.state.unsettled() if x["key"] == key), None)
+            if w is None:
+                raise RuntimeError(f"no fill being settled under {key}")
+            if not w.get("expired"):
+                raise RuntimeError(f"{key} is still being settled by the bot: only a fill unsettled after a day is released by hand")
+            if settled < 0:
+                raise RuntimeError("settled cannot be negative")
+            booked = int(w["shares"])
+            most = max(int(w.get("askedShares") or 0), booked)
+            if settled > most:
+                raise RuntimeError(f"the order was for {js_num(from_micro(most))} shares; {js_num(from_micro(settled))} cannot have settled")
+            # nor less than was seen CONFIRMED (final): a BUY counts what arrived, net of its fee shares
+            least = int((w.get("confirmedNetShares") if w["side"] == "buy" else w.get("confirmedShares")) or 0)
+            if settled < least:
+                raise RuntimeError(f"{js_num(from_micro(least))} shares of it were seen CONFIRMED; {js_num(from_micro(settled))} cannot be all that settled")
+            if w["side"] == "sell":
+                if settled > booked:
+                    self.state.reduce(w["target"], w["tokenId"], settled - booked)
+            else:
+                # a BUY: `settled` = the shares that really arrived (fees taken). Other than booked, or with what it really cost
+                # given, the position takes both; the daily spend only ever goes up
+                booked_net = int(w.get("netShares") or w["shares"])
+                if settled != booked_net and paid_usdc is None:
+                    raise RuntimeError("a BUY that settled other than booked needs what it really cost: --usdc <total paid>")
+                if paid_usdc is not None:
+                    if paid_usdc < 0:
+                        raise RuntimeError("usdc cannot be negative")
+                    # nor less than what was seen CONFIRMED (final)
+                    if paid_usdc + CENT < int(w.get("confirmedUsdc") or 0):
+                        raise RuntimeError(f"{fmt_usd(int(w['confirmedUsdc']))} of it was seen CONFIRMED; {fmt_usd(paid_usdc)} cannot be all it cost")
+                    # nothing can have cost more than the order's size at its limit (a cent of rounding)
+                    if w.get("limit"):
+                        cap = most * int(w["limit"]) // UNIT + CENT
+                        if paid_usdc > cap:
+                            raise RuntimeError(f"the BUY could cost at most {fmt_usd(cap)}; {fmt_usd(paid_usdc)} cannot be right")
+                    booked_usdc = int(w.get("usdc") or 0)
+                    if not w.get("marketClosed"):
+                        self.state.add_confirmed({"target": w["target"], "tokenId": w["tokenId"], "conditionId": w["conditionId"],
+                                                  "question": w.get("question"), "outcome": w.get("outcome")}, settled - booked_net, paid_usdc - booked_usdc)
+                    spent_so_far = int(w.get("spentUsdc") or w.get("usdc") or 0)
+                    if paid_usdc > spent_so_far:
+                        self.state.add_spend(paid_usdc - spent_so_far, self._dt())
+            self.state.remove_unsettled(key)
+            self._record({"eventId": f"release:{key}", "target": w["target"], "decision": "settlement_released", "side": w["side"],
+                          "orderId": w["orderId"], "tokenId": w["tokenId"], "booked": from_micro(booked), "settled": from_micro(settled),
+                          **({"usdc": fmt_usd(paid_usdc)} if paid_usdc is not None else {})}, "warn")
+
+        await self._serial(run)
 
     async def reconcile(self, key: str, result: Optional[tuple[int, int]]) -> None:
         """The operator's verdict on an order the bot could not settle: None = it did not fill; otherwise (shares, usdc)
@@ -396,6 +501,9 @@ class CopyEngine:
             p = next((x for x in self.state.pending_orders() if x["key"] == key), None)
             if p is None:
                 raise RuntimeError(f"no pending order {key}")
+            # an order seen matched (or seen FAILED: that can still turn CONFIRMED) is the bot's to follow until it hands it over
+            if not p.get("needsReconcile") and (p.get("sawFailed") or p.get("sawMatched") or int(p.get("seenShares") or 0) > 0):
+                raise RuntimeError(f"{key} was seen matched and is still being followed by the bot: it can be settled by hand once `reconcile` lists it")
             if result:
                 validate_reconcile(p, result)
             self.state.remove_pending_order(key)
@@ -441,14 +549,17 @@ class CopyEngine:
         held = state.position(target, token_id)
         if not held:
             # the BUY that would give us the position is still being confirmed (or awaits reconcile): wait for its
-            # verdict — filled means sell it, not filled means there is nothing to exit
-            if self._pending_buy(target, token_id):
+            # verdict — filled means sell it, not filled means there is nothing to exit. So does a SELL still settling: its
+            # settlement may yet give shares back to sell.
+            if self._pending_buy(target, token_id) or self._settling_sell(target, token_id):
                 state.update_pending_exit(target, token_id, nextAt=self.now() + self._exit_delay(0))
                 state.save()
                 return
             return done("exit_done")
-        # an exit order still being confirmed: wait for it rather than sell the same shares twice
-        if any(p["target"] == target and p["tokenId"] == token_id and p["side"] == "sell" for p in state.pending_orders()):
+        # an exit order still being confirmed, or one whose settlement is still being checked (it may yet deliver more than
+        # was booked): wait for it rather than sell the same shares twice
+        if any(p["target"] == target and p["tokenId"] == token_id and p["side"] == "sell" for p in state.pending_orders()) \
+                or any(u["target"] == target and u["tokenId"] == token_id and u["side"] == "sell" for u in state.unsettled()):
             state.update_pending_exit(target, token_id, nextAt=self.now() + self._exit_delay(0), lowBalanceReads=0, lowBalanceSince=None)
             state.save()
             return
@@ -484,9 +595,20 @@ class CopyEngine:
         except Exception as e:
             return retry("exit_retry_balance_failed", reason=str(e)[:200])
         others = state.shares_held_by_others(target, token_id)
-        available = balance - others
+        # shares other targets sold at a match not CONFIRMED yet: still in the wallet, and not ours
+        # — and those other targets' BUYs still being settled may have brought beyond what they booked
+        settling = state.unsettled_sells_by_others(target, token_id) + state.unsettled_buy_extra_by_others(target, token_id)
+        available = balance - others - settling
         if available < shares:
             shares = available if available > 0 else 0
+        # (or because another target's sale is still being checked at all: its books may still carry shares it has sold)
+        if shares <= 0 and (settling > 0 or any(u["side"] == "sell" and u["tokenId"] == token_id and u["target"] != target for u in state.unsettled())):
+            # short only because of another target's sale still settling: wait for it — this proves nothing about our balance
+            return retry("exit_retry_other_sale_settling", balance=from_micro(balance), bookedToOthers=from_micro(others),
+                         settlingForOthers=from_micro(settling))
+        if shares <= 0 and state.unsettled_buys_by_others(target, token_id):
+            # another target's BUY is booked but may not be in the wallet yet: the shortfall may be theirs, not ours — wait for it
+            return retry("exit_retry_other_buy_settling", balance=from_micro(balance), bookedToOthers=from_micro(others))
         if shares <= 0:
             # The balance endpoint can lag a fill we have just booked (a late BUY, a fresh reconcile). One reading of
             # "not there" is not proof: retry, and only give up once it has held for a while.
@@ -516,15 +638,160 @@ class CopyEngine:
                                   "sentAt": now, "attempts": 0, "nextAt": now + self._recheck_delay(0)},
                            {**base, "decision": "sell_submitted", "limit": from_micro(bid), "shares": from_micro(shares)})
         r = await ex.sell_fak(token_id, held["conditionId"], bid, shares, proto["v2"])
-        cost_of_sold = int(held["costUsdc"]) * r.shares // int(held["shares"])
-        self._after_order(key, r, base, {"pnl": fmt_usd(r.usdc - r.feeUsdc - cost_of_sold)} if r.status == "filled" else {})
-        # done only when nothing is left AND no BUY on this outcome can still turn into shares (a DCA add being
-        # confirmed): otherwise its late fill would reopen a position with no exit behind it
-        if r.status == "filled" and not state.position(target, token_id) and not self._pending_buy(target, token_id):
+        # the profit is on what was seen sold; the books may take off more (shares that may still go)
+        sold_shares, sold_usdc = r.observed if r.observed is not None else (r.shares, r.usdc)
+        cost_of_sold = int(held["costUsdc"]) * sold_shares // int(held["shares"])
+        self._after_order(key, r, base, {"pnl": fmt_usd(sold_usdc - r.feeUsdc - cost_of_sold)} if r.status == "filled" else {})
+        # done only when nothing is left AND nothing on this outcome can still change that: a BUY being confirmed (a DCA
+        # add), or this SELL's settlement (it may give shares back)
+        if (r.status == "filled" and not state.position(target, token_id) and not self._pending_buy(target, token_id)
+                and not self._settling_sell(target, token_id)):
             return done("exit_done")
         # partial, unfilled, unconfirmed or rejected: try again later
         state.update_pending_exit(target, token_id, attempts=exit_["attempts"] + 1, nextAt=self.now() + self._exit_delay(exit_["attempts"]))
         state.save()
+
+    def _watch_settlement(self, p: dict[str, Any], order_id: Optional[str], shares: int, net_shares: int, usdc: int, told: int,
+                          total_unknown: bool, observed: int = 0, confirmed: Optional[tuple[int, int, int]] = None) -> None:
+        """Keep an eye on a fill booked before it settled (see the state's `unsettled`). Without an order id it cannot
+        be looked up."""
+        if not order_id:
+            self._record({"eventId": f"settle:{p['key']}", "target": p["target"], "decision": "settlement_unverifiable", "side": p["side"],
+                          "tokenId": p["tokenId"], "key": p["key"], "reason": "booked from the order response without an order id: check polymarket.com that it settled"}, "warn")
+            return
+        now = self.now()
+        # the part of the BUY's reservation not booked may still be spent: it moves to the watch
+        left = int(p["reserveUsdc"]) - usdc if p["side"] == "buy" and p.get("reserveUsdc") else 0
+        self.state.add_unsettled({
+            "key": p["key"], "side": p["side"], "orderId": order_id, "target": p["target"], "tokenId": p["tokenId"],
+            "conditionId": p["conditionId"], **({"question": p["question"]} if p.get("question") is not None else {}),
+            **({"outcome": p["outcome"]} if p.get("outcome") is not None else {}),
+            "sinceMs": p["sentAt"] - 30_000, **({"askedShares": p["shares"]} if p.get("shares") else {}), **({"limit": p["limit"]} if p.get("limit") else {}), "shares": str(shares), "netShares": str(net_shares), "usdc": str(usdc),
+            "toldShares": str(told if told > shares else 0), **({"observedShares": str(observed)} if observed > 0 else {}),
+            **({"confirmedShares": str(confirmed[0]), "confirmedNetShares": str(confirmed[1]), "confirmedUsdc": str(confirmed[2])} if confirmed else {}),
+            **({"reserveUsdc": str(left)} if left > 0 else {}),
+            **({"spentUsdc": str(usdc)} if p["side"] == "buy" else {}),
+            **({"totalUnknown": True} if total_unknown else {}),
+            "bookedAt": now, "attempts": 0, "nextAt": now + self._recheck_delay(0),
+        })
+
+    async def _check_settlement(self, w: dict[str, Any], now: float) -> None:
+        """One look at a booked fill's settlement. Settled as booked: done. Otherwise the books are left as they are — a
+        FAILED can still turn CONFIRMED, so moving them could sell what is not ours or lose what is — and the operator is
+        told once the grace period is over; the order is watched for a day."""
+        state = self.state
+        booked = int(w["shares"])
+
+        def end(decision: str, level: str, **extra: Any) -> None:
+            state.remove_unsettled(w["key"])
+            self._record({"eventId": f"settle:{w['key']}", "target": w["target"], "decision": decision, "side": w["side"], "orderId": w["orderId"],
+                          "tokenId": w["tokenId"], **extra}, level)
+
+        def later() -> None:
+            state.update_unsettled(w["key"], attempts=w["attempts"] + 1, nextAt=now + self._recheck_delay(w["attempts"] + 1))
+            state.save()
+
+        def give_up(decision: str, **extra: Any) -> None:
+            # a day without settling as booked: the watch stops looking, but keeps what it protects — a SELL's shares may still
+            # be in the wallet, a BUY may still spend its reservation — until the operator releases it
+            state.update_unsettled(w["key"], expired=True)
+            held_what = "its shares stay protected" if w["side"] == "sell" else "its reservation and outcome stay held"
+            self._record({"eventId": f"settle:{w['key']}", "target": w["target"], "decision": decision, "side": w["side"], "orderId": w["orderId"],
+                          "tokenId": w["tokenId"], "key": w["key"], **extra,
+                          "release": f"{held_what} until `pmwallets-copytrade reconcile {w['key']} --release --settled <shares>`, once polymarket.com shows how many really settled"}, "error")
+
+        try:
+            f = _with_settlement(await self.exchange.fills_of(w["orderId"], w["conditionId"], w["sinceMs"]))
+        except Exception as e:
+            if now - w["bookedAt"] > RECHECK_GIVE_UP_MS:
+                return give_up("settlement_unverified", booked=from_micro(booked),
+                               reason=f"could not look the order up for a day: {str(e)[:160]} — check polymarket.com that it settled")
+            if now - w["bookedAt"] >= SETTLE_GRACE_MS and not w.get("alerted"):
+                # past the grace period and still not looked up: the operator is told now, not in a day
+                state.update_unsettled(w["key"], alerted=True)
+                self._record({"eventId": f"settle:{w['key']}", "target": w["target"], "decision": "settlement_unverified_yet", "side": w["side"],
+                              "orderId": w["orderId"], "tokenId": w["tokenId"], "key": w["key"], "booked": from_micro(booked),
+                              "reason": f"its trades cannot be looked up: {str(e)[:160]} — still trying; check polymarket.com that it settled"}, "error")
+            return later()
+        # the most shares ever seen matched for this order: a later lookup showing less proves nothing
+        seen_now = f.shares + f.failedShares
+        observed = max(int(w.get("observedShares") or 0), seen_now)
+        confirmed_most = max(int(w.get("confirmedShares") or 0), f.confirmed.shares)
+        confirmed_net_most = max(int(w.get("confirmedNetShares") or 0), f.confirmed.shares - f.confirmed.feeShares)
+        confirmed_usdc_most = max(int(w.get("confirmedUsdc") or 0), f.confirmed.usdc)
+        if seen_now > 0:
+            state.update_unsettled(w["key"], observedShares=str(observed), confirmedShares=str(confirmed_most), confirmedNetShares=str(confirmed_net_most),
+                                   confirmedUsdc=str(confirmed_usdc_most))
+        # what the order's response (or the pending order) said matched: a figure, compared to rounding
+        told = int(w.get("toldShares") or 0)
+        c = f.confirmed
+        confirmed = c.shares
+        grace_over = now - w["bookedAt"] >= SETTLE_GRACE_MS
+        # what the books carry, against what CONFIRMED: shares, the net shares (BUY fees come in shares) and the USDC (to the cent)
+        net = c.shares - c.feeShares if w["side"] == "buy" else c.shares
+        booked_net = int(w.get("netShares") or w["shares"])
+        booked_usdc = int(w["usdc"]) if w.get("usdc") is not None else c.usdc
+        if confirmed > booked + SHARE_SLACK:
+            # more CONFIRMED than booked: CONFIRMED is final, so the books follow it up — never down (a FAILED can still settle)
+            pos = {"target": w["target"], "tokenId": w["tokenId"], "conditionId": w["conditionId"], "question": w.get("question"), "outcome": w.get("outcome")}
+            spent = int(w.get("spentUsdc") or w.get("usdc") or 0)
+            more = max(c.usdc - spent, 0)  # beyond what the daily spend already counts
+            patch: dict[str, Any] = {"shares": str(confirmed), "netShares": str(net), "usdc": str(c.usdc)}
+            if w["side"] == "buy":
+                # its market resolved meanwhile: the shares are redeemed by Polymarket, not held — only the money is booked
+                if not w.get("marketClosed"):
+                    # the position's cost follows what was really paid, either way; the daily spend only ever goes up
+                    state.add_confirmed(pos, net - booked_net, c.usdc - booked_usdc)
+                state.add_spend(more, self._dt())
+                patch["reserveUsdc"] = str(max(int(w.get("reserveUsdc") or 0) - more, 0))
+                patch["spentUsdc"] = str(spent + more)
+            else:
+                state.reduce(w["target"], w["tokenId"], confirmed - booked)
+            state.update_pending_exit(w["target"], w["tokenId"], lowBalanceReads=0, lowBalanceSince=None)
+            state.update_unsettled(w["key"], **patch)
+            self._record({"eventId": f"settle:{w['key']}", "target": w["target"], "decision": "settlement_booked_more", "side": w["side"], "orderId": w["orderId"],
+                          "tokenId": w["tokenId"], "booked": from_micro(booked), "confirmed": from_micro(confirmed)}, "warn")
+            booked, booked_net, booked_usdc = confirmed, net, c.usdc
+        usdc_gap = c.usdc - booked_usdc
+        usdc_off = not -CENT <= usdc_gap <= CENT
+        # every trade CONFIRMED and the shares as booked (to rounding), and nothing less than the response (or an earlier lookup)
+        # said matched. The grace period only decides when the operator is told. When nothing said how much matched in all,
+        # only the whole order CONFIRMED proves the history complete (an order cannot fill beyond its size; waiting proves
+        # nothing): short of that, the watch runs its day and goes to the operator.
+        gap = confirmed - booked
+        asked = int(w.get("askedShares") or 0)
+        total_known = not w.get("totalUnknown") or (asked > 0 and confirmed >= asked)  # exactly: no reports to reconcile here
+        as_booked = (confirmed > 0 and f.failedShares == 0 and confirmed == f.shares and -SHARE_SLACK <= gap <= SHARE_SLACK
+                     and confirmed + SHARE_SLACK >= told and confirmed >= observed and total_known)
+        # the shares settled: a USDC that differs from what was booked is reported, and holds nothing up
+        if as_booked:
+            # all of it CONFIRMED (final): the books take the exact figures — rounding, and the net shares a BUY really got
+            pos = {"target": w["target"], "tokenId": w["tokenId"], "conditionId": w["conditionId"], "question": w.get("question"), "outcome": w.get("outcome")}
+            d_net = net - booked_net if w["side"] == "buy" else booked - confirmed  # shares the position should gain
+            # a BUY's net shares move without its cost (the USDC is settled below); a SELL that sold more sells at the average cost
+            # (a SELL that sold a rounding less leaves the crumb, too small to sell, off the books)
+            if (d_net != 0 and not w.get("marketClosed")) if w["side"] == "buy" else d_net > SHARE_SLACK:
+                state.add_confirmed(pos, d_net, 0)
+            elif d_net < 0 and w["side"] == "sell":
+                state.reduce(w["target"], w["tokenId"], -d_net)
+            # a BUY that cost other than booked: the position's cost follows, and more is spent too (the daily cap counts it)
+            if w["side"] == "buy" and usdc_gap != 0:
+                state.add_cost(w["target"], w["tokenId"], usdc_gap)
+            latest = next((x for x in state.unsettled() if x["key"] == w["key"]), w)  # a correction above may have counted spend already
+            spent_so_far = int(latest.get("spentUsdc") or latest.get("usdc") or 0)
+            if w["side"] == "buy" and c.usdc > spent_so_far:
+                state.add_spend(c.usdc - spent_so_far, self._dt())
+            return end("settlement_confirmed", "warn" if w.get("alerted") or usdc_off else "info", shares=from_micro(confirmed),
+                       **({"bookedUsdc": fmt_usd(booked_usdc), "confirmedUsdc": fmt_usd(c.usdc)} if usdc_off else {}))
+        facts = {"booked": from_micro(booked), "confirmed": from_micro(confirmed), "failed": from_micro(f.failedShares), "pending": from_micro(f.shares - confirmed),
+                 "bookedNet": from_micro(booked_net), "confirmedNet": from_micro(net), "bookedUsdc": fmt_usd(booked_usdc), "confirmedUsdc": fmt_usd(c.usdc)}
+        if now - w["bookedAt"] > RECHECK_GIVE_UP_MS:
+            return give_up("settlement_unresolved", **facts, reason=_settle_advice(w["side"]))
+        if grace_over and not w.get("alerted"):
+            state.update_unsettled(w["key"], alerted=True)
+            self._record({"eventId": f"settle:{w['key']}", "target": w["target"], "decision": "settlement_mismatch", "side": w["side"], "orderId": w["orderId"],
+                          "tokenId": w["tokenId"], "key": w["key"], **facts, "reason": _settle_advice(w["side"])}, "error")
+        later()
 
     async def tick(self) -> None:
         """Periodic work: resolve orders whose outcome is not known yet, retry pending exits. Everything it needs is in
@@ -536,10 +803,13 @@ class CopyEngine:
             for p in list(state.pending_orders()):
                 if p.get("needsReconcile") or p["nextAt"] > now:
                     continue
+                legacy = False
                 try:
                     since = p["sentAt"] - 30_000 if p["orderId"] else p["sentAt"] - 5_000
-                    f = await ex.fills_of(p["orderId"], p["conditionId"], since,
-                                          OrderMatch(p["tokenId"], p["side"], int(p.get("shares") or 0), int(p.get("limit") or 0), state.is_booked))
+                    raw = await ex.fills_of(p["orderId"], p["conditionId"], since,
+                                            OrderMatch(p["tokenId"], p["side"], int(p.get("shares") or 0), int(p.get("limit") or 0), state.is_booked))
+                    legacy = raw.confirmed is None
+                    f = _with_settlement(raw)
                 except Exception as e:
                     if now - p["sentAt"] > RECHECK_GIVE_UP_MS:
                         self._needs_reconcile(p, f"could not look the order up for a day: {str(e)[:160]}")
@@ -554,12 +824,41 @@ class CopyEngine:
                     listed = "; ".join(f"{c['orderId']} {js_num(from_micro(c['shares']))} sh / {fmt_usd(c['usdc'])}" for c in f.candidates)
                     self._needs_reconcile(p, f"the order id never came back; possible fill(s): {listed}")
                     continue
-                if f.shares > 0:
+                # the most shares ever seen matched for this order: a later lookup showing less proves nothing
+                expected = max(int(p.get("seenShares") or 0), f.shares + f.failedShares)
+                # exact history, kept apart from the response's figure (which is compared to rounding)
+                observed_so_far = max(int(p.get("observedShares") or 0), f.shares + f.failedShares)
+                # once seen FAILED, a trade still only MATCHED (or RETRYING) is not booked: the order waits for a CONFIRMED one
+                if f.shares > 0 and not (p.get("sawFailed") and f.confirmed.shares == 0):
                     state.remove_pending_order(p["key"])
-                    self._book(p, f)
+                    # once seen FAILED, a BUY books only what is CONFIRMED: the rest is the watch's to follow (and to book up)
+                    fb = replace(f, shares=f.confirmed.shares, usdc=f.confirmed.usdc, feeShares=f.confirmed.feeShares) \
+                        if p.get("sawFailed") and p["side"] == "buy" else f
+                    b = bookable(fb, p["side"], expected)
+                    self._book(p, b)
+                    # how much matched in all is known only if the order's answer said so; otherwise only the whole order CONFIRMED settles it
+                    told = int(p.get("toldShares") or 0)
+                    # a gateway that reports no settlement (written before 1.1.0) is taken at its word, as before: nothing to watch
+                    if not legacy:
+                        self._watch_settlement(p, p["orderId"], b.shares, b.shares - b.feeShares if p["side"] == "buy" else b.shares, b.usdc,
+                                               max(told, expected), told == 0, observed_so_far,
+                                               (f.confirmed.shares, f.confirmed.shares - f.confirmed.feeShares, f.confirmed.usdc))
                     self._record({"eventId": f"recheck:{p['key']}", "target": p["target"], "decision": "late_fill", "side": p["side"],
                                   "orderId": p["orderId"] or ",".join(f.orderIds),
-                                  "shares": from_micro(f.shares - f.feeShares if p["side"] == "buy" else f.shares), "usdc": fmt_usd(f.usdc)}, "warn")
+                                  "shares": from_micro(f.shares - f.feeShares if p["side"] == "buy" else f.shares), "usdc": fmt_usd(f.usdc),
+                                  **({"booked": from_micro(b.shares)} if b.shares != f.shares else {}), **({} if legacy else {"settlement": "pending"})}, "warn")
+                    continue
+                if f.failedShares > 0 or p.get("sawFailed") or p.get("sawMatched") or int(p.get("seenShares") or 0) > 0:
+                    # it matched, but settlement FAILED: nothing moved — yet a FAILED can still turn CONFIRMED (and a lookup that
+                    # shows nothing proves nothing once it has been seen). The order stays open, reservation and all, until it
+                    # settles or a day has passed; then the operator decides.
+                    if now - p["sentAt"] > RECHECK_GIVE_UP_MS:
+                        self._needs_reconcile(p, "it was seen matched (or its trades FAILED to settle on chain) and nothing settled for a day: check polymarket.com whether any of it did")
+                    else:
+                        state.update_pending_order(p["key"], attempts=p["attempts"] + 1, nextAt=now + self._recheck_delay(p["attempts"] + 1),
+                                                 **({"sawFailed": True} if f.failedShares > 0 else {}),
+                                                 seenShares=str(expected), observedShares=str(observed_so_far))
+                        state.save()
                     continue
                 if p["attempts"] + 1 >= RECHECK_ATTEMPTS and now - p["sentAt"] >= RECHECK_MIN_AGE_MS:
                     state.remove_pending_order(p["key"])
@@ -567,6 +866,15 @@ class CopyEngine:
                 else:
                     state.update_pending_order(p["key"], attempts=p["attempts"] + 1, nextAt=now + self._recheck_delay(p["attempts"] + 1))
                     state.save()
+            # a few lookups per tick (each reads the market's trades): the exits below must not wait behind a burst of them
+            lookups = 0
+            for w in sorted(state.unsettled(), key=lambda x: x["nextAt"]):
+                if w.get("expired") or w["nextAt"] > now:
+                    continue
+                lookups += 1
+                if lookups > SETTLE_LOOKUPS_PER_TICK:
+                    break
+                await self._check_settlement(w, now)
             for e in list(state.pending_exits()):
                 if e["nextAt"] > now:
                     continue
@@ -591,9 +899,33 @@ class CopyEngine:
                 pnl = fmt_usd(value - int(p["costUsdc"]))
                 self.state.drop(p["target"], p["tokenId"])
                 self.state.remove_pending_exit(p["target"], p["tokenId"])
+                # the market is settled: a SELL still being checked has nothing left to protect; a BUY keeps its watch (it may
+                # still spend its reservation) but no longer brings shares into the books
+                # keep watching either way (a SELL that does not settle leaves the winning shares in the wallet: the operator must
+                # hear of it), but no exit and no new shares on the books
+                for u in [x for x in self.state.unsettled() if x["target"] == p["target"] and x["tokenId"] == p["tokenId"]]:
+                    self.state.update_unsettled(u["key"], marketClosed=True)
+                # a BUY still being checked on it: the payout counts shares that may never have arrived
+                unsure = any(u["target"] == p["target"] and u["tokenId"] == p["tokenId"] and u["side"] == "buy" for u in self.state.unsettled())
                 self.state.log_decision({"eventId": f"settle:{p['conditionId']}:{p['tokenId']}:{p['target']}", "target": p["target"], "decision": "settled",
-                                         "market": m.question, "outcome": p.get("outcome"), "won": winner, "payout": fmt_usd(value), "pnl": pnl})
+                                         "market": m.question, "outcome": p.get("outcome"), "won": winner, "payout": fmt_usd(value), "pnl": pnl,
+                                         **({"includesUnsettled": True} if unsure else {})})
                 self.log.info("settled", {"target": _short(p["target"]), "market": m.question, "outcome": p.get("outcome"), "won": winner, "pnl": pnl})
+            # fills still being checked whose position is already gone (an exit sold it): their market may have resolved too
+            st = self.state
+            orphans = {u["conditionId"] for u in st.unsettled()
+                       if not st.position(u["target"], u["tokenId"]) and not u.get("marketClosed")}
+            for condition_id in orphans:
+                try:
+                    m = await self.exchange.market(condition_id, 0)
+                except Exception:
+                    continue
+                if not m.closed:
+                    continue
+                for u in [x for x in st.unsettled() if x["conditionId"] == condition_id and not st.position(x["target"], x["tokenId"])]:
+                    st.update_unsettled(u["key"], marketClosed=True)
+                    # nothing can come back to sell in a resolved market: an exit waiting on it is over
+                    st.remove_pending_exit(u["target"], u["tokenId"])
             self.state.save()
 
         await self._serial(run)

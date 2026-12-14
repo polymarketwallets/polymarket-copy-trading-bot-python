@@ -206,7 +206,8 @@ AGENT_MCP_INSTRUCTIONS = """pmwallets-copytrade: trade on Polymarket from the ac
 - Before an order: market (question, outcomes, order book) and balance / positions.
 - order_buy spends at most usdc (or buys exact shares), fill-or-kill at maxPrice or better (default: the best ask now). order_sell sells shares (or all) fill-and-kill at minPrice or better.
 - Always pass key (e.g. the eventId of the fill you are reacting to): the same key never sends a second order, so retrying is safe.
-- status unknown, or verify: true, means the order may have filled: check trades before sending another."""
+- status unknown, or verify: true, means the order may have filled: check trades before sending another.
+- settlement: pending means it matched but not every trade is CONFIRMED on chain yet; a trade whose settlement fails moves nothing, the others did. Do not send it again with a new key: the original may still go through, and these tools cannot tell how one order settled — ask a human to check the order on polymarket.com first (retrying with the same key only returns its result)."""
 
 
 _NULL_KEY: Any = object()  # `key: null` in a tool call: present, and not a string

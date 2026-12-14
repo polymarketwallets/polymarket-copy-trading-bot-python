@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import re
-
 import asyncio
 import os
 import platform
+import re
 import shutil
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -27,7 +27,7 @@ HELP = """pmwallets-copytrade — copy the Polymarket wallets you follow on PMWa
   pmwallets-copytrade run [--config config.yaml] [--json]
   pmwallets-copytrade check [--config config.yaml]    verify the trading setup (read-only; places no order)
   pmwallets-copytrade status [--config config.yaml]
-  pmwallets-copytrade reconcile [<key> --none | <key> --filled <shares> --usdc <usdc>] [--config config.yaml]
+  pmwallets-copytrade reconcile [<key> --none | <key> --filled <shares> --usdc <usdc> | <key> --release --settled <shares> [--usdc <usdc>]] [--config config.yaml]
       settle an order the bot could not verify by itself (see `status`); run it with the bot stopped
   pmwallets-copytrade diagnose [--config config.yaml]
       write pmw-diagnose-<time>.json.gz for support@pmwallets.com: logs, decisions, state and `check`, no keys
@@ -99,7 +99,7 @@ def _iso_ms(ms: float) -> str:
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-async def _reconcile(cfg: Any, key: str, result: Any) -> None:
+async def _reconcile(cfg: Any, key: str, result: Any, release: Optional[int] = None, paid: Optional[int] = None) -> None:
     from .engine import CopyEngine
     from .polymarket import PolymarketGateway
     from dataclasses import replace
@@ -107,7 +107,10 @@ async def _reconcile(cfg: Any, key: str, result: Any) -> None:
     log = ConsoleLogger()
     st = BotState(cfg.dataDir, cfg.mode)
     engine = CopyEngine(cfg, PolymarketGateway(replace(cfg.polymarket, privateKey=None), log), st, log, None)
-    await engine.reconcile(key, result)
+    if release is not None:
+        await engine.release_settlement(key, release, paid)
+    else:
+        await engine.reconcile(key, result)
 
 
 ACCOUNT_TYPES = ["0 · plain wallet (EOA)", "1 · Proxy Wallet (older email/Google account)", "2 · Safe Wallet (older browser-wallet account)",
@@ -131,7 +134,7 @@ async def _check(path: str, out: Callable[[str], None] = print) -> int:
     the money. Exit 0 only when all of it is in order."""
     from pmwallets import Client
 
-    from .polymarket import EXCHANGE_V3, PolymarketGateway, exchange_v3_approval
+    from .polymarket import EXCHANGE_V3, MAX_ALLOWANCE_FROM, PolymarketGateway, approval_state, exchange_v3_approval
     from .run import _proxy_from_env, funder_mismatch
     from .geo import check_geo, describe_geo
     from .wallets import check_funder
@@ -200,10 +203,24 @@ async def _check(path: str, out: Callable[[str], None] = print) -> int:
             others = [k for k in zero if k.lower() != EXCHANGE_V3.lower()]
             if others:
                 out(f"  ! no approval yet for {', '.join(others)} — orders routed through it will fail")
-            if v3 != "approved":
+            if v3 in ("zero", "missing"):
                 out(f"  ! {'no' if v3 == 'zero' else 'Polymarket reports no'} pUSD approval for ExchangeV3 ({EXCHANGE_V3}), which trades Polymarket V2 markets"
                     f" (every new market from 2026-11-02): BUYs there will be rejected — {'see the README' if sig_type == 0 else 'accept the approval prompt on polymarket.com'}")
-            if not others and v3 == "approved":
+                # once only the maximum is accepted, an ExchangeV3 approval that cannot be seen at all fails too (a zero one does below)
+                if v3 == "missing" and time.time() * 1000 >= MAX_ALLOWANCE_FROM:
+                    problems += 1
+            # from 2026-12-29 only the maximum allowance is accepted: anything less (none included) rejects the orders through that spender
+            partial = [k for k, v in allowances.items() if approval_state(v) != "approved"]
+            if partial:
+                msg = (f"pUSD approval below the maximum for {', '.join(partial)}: from 2026-12-29 Polymarket rejects orders from such a wallet"
+                       f" even when the allowance covers them — {'approve the maximum amount (see the README)' if sig_type == 0 else 'accept the approval prompt on polymarket.com'}")
+                # a warning until the rule takes effect, a failure from then on
+                if time.time() * 1000 >= MAX_ALLOWANCE_FROM:
+                    bad(msg)
+                    problems += 1
+                else:
+                    out(f"  ! {msg}")
+            if not others and v3 == "approved" and not partial:
                 ok("exchange approvals in place, ExchangeV3 (Polymarket V2 markets) included")
         if usdc > 0:
             ok(f"balance {fmt_usd(usdc)} available to trade")
@@ -345,6 +362,12 @@ def main(argv: list[str] | None = None) -> None:
                 nr = p.get("needsReconcile")
                 print(f"  {'NEEDS RECONCILE' if nr else 'checking'}  {p['side']}  {(p.get('question') or p['conditionId'])[:50]}  sent {_iso_ms(p['sentAt'])}  "
                       f"order {p.get('orderId') or '(no id)'}  key {p['key']}" + (f"\n      {nr}" if nr else ""))
+            us = st.unsettled()
+            if us:
+                print(f"{len(us)} fill(s) booked, settlement on chain not CONFIRMED yet:")
+            for u in us:
+                print(f"  {u['side']}  {(u.get('question') or u['conditionId'])[:50]}  {from_micro(int(u['shares'])):.2f} sh booked"
+                      f"{' (EXPIRED: see `reconcile`)' if u.get('expired') else ' (NOT SETTLED AS BOOKED: see the log)' if u.get('alerted') else ''}  order {u['orderId']}  since {_iso_ms(u['bookedAt'])}")
             if st.pending_exits():
                 print(f"{len(st.pending_exits())} exit(s) being retried")
             return
@@ -357,13 +380,37 @@ def main(argv: list[str] | None = None) -> None:
                 if not key:
                     st = BotState(cfg.dataDir, cfg.mode)
                     open_ = [p for p in st.pending_orders() if p.get("needsReconcile")]
-                    if not open_:
+                    expired = [u for u in st.unsettled() if u.get("expired")]
+                    if not open_ and not expired:
                         print("nothing to reconcile")
                         return
                     for p in open_:
                         print(f"{p['key']}\n  {p['side']} {p.get('question') or p['conditionId']} [{p.get('outcome') or '?'}] sent {_iso_ms(p['sentAt'])} "
                               f"order {p.get('orderId') or '(no id)'}\n  {p['needsReconcile']}")
-                    print("\nCheck your trade history on polymarket.com, then: reconcile <key> --none  |  reconcile <key> --filled <shares> --usdc <usdc>")
+                    if open_:
+                        print("\nCheck your trade history on polymarket.com, then: reconcile <key> --none  |  reconcile <key> --filled <shares> --usdc <usdc>")
+                    for u in expired:
+                        print(f"{u['key']}\n  {u['side'].upper()} {u.get('question') or u['conditionId']} [{u.get('outcome') or '?'}] {from_micro(int(u['shares'])):.2f} sh booked, "
+                              f"not settled as booked after a day, order {u['orderId']}")
+                    if expired:
+                        print("\nA SELL's shares are kept from every exit, a BUY keeps its reservation. Check on polymarket.com how many really settled. "
+                              "A SELL that delivered fewer than it booked left those shares in the wallet with no position: sell only those by hand "
+                              "(what is still on the books stays the bot's). Then: reconcile <key> --release --settled <shares> (a BUY that settled other than booked: also --usdc <total paid>)")
+                    return
+                if "--release" in argv:
+                    if "--settled" not in argv:
+                        raise RuntimeError("say how many shares this order really settled: --release --settled <shares>")
+                    settled = _arg(argv, "--settled", "")
+                    if not re.fullmatch(r"\d+(\.\d{1,6})?", settled):
+                        raise RuntimeError(f"--settled takes a plain number of shares (up to 6 decimals), not {settled!r}")
+                    paid = None
+                    if "--usdc" in argv:
+                        usdc = _arg(argv, "--usdc", "")
+                        if not re.fullmatch(r"\d+(\.\d{1,6})?", usdc):
+                            raise RuntimeError(f"--usdc takes a plain amount (up to 6 decimals), not {usdc!r}")
+                        paid = to_micro(usdc)
+                    asyncio.run(_reconcile(cfg, key, None, release=to_micro(settled), paid=paid))
+                    print("released")
                     return
                 if "--none" in argv:
                     result = None

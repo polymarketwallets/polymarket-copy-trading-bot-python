@@ -210,6 +210,18 @@ def test_one_key_is_claimed_once_across_threads():
     matches(keys.get("fill-threads"), {"status": "sending", "key": "fill-threads"})
 
 
+async def test_an_order_seen_matched_is_never_to_be_resent_with_a_new_key():
+    cfg = cfg_of("live")
+    ex = FakeEx()
+    for seen in ({"sawFailed": True}, {"sawMatched": True}):
+        async def matched(*_, seen=seen):
+            return OrderOutcome(orderId="0xo", status="none", reason="settlement_failed", recheck=True, **seen)
+        ex.result = matched
+        r = await place_order(cfg, ex, buy(), keys_of(cfg))
+        matches(r, {"status": "none", "settlement": "pending", "verify": True})
+        assert "do not send it again with a new key" in r["note"]
+
+
 async def test_an_unconfirmed_result_asks_the_caller_to_verify_a_crash_mid_send_is_never_resent():
     cfg = cfg_of("live")
     ex = FakeEx()
