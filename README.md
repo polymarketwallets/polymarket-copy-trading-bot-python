@@ -119,11 +119,23 @@ rejected order.
   and watched for a day. More CONFIRMED than booked is booked at once (CONFIRMED is final); less is never taken off the
   books by the bot on its own — a FAILED can still settle — so check polymarket.com: shares a failed SELL did not deliver are still in the wallet. A fill still unsettled after a day keeps
   what it protects — a SELL's shares out of every exit, a BUY's reservation and outcome — until you have checked it and
-  run `reconcile <key> --release --settled <shares that really settled>` (for a BUY, the shares that arrived; one that
-  settled other than booked also takes `--usdc <total it really cost>`). `status` lists the fills being checked.
+  run `reconcile <key> --release --settled <shares that really settled>` (for a BUY, the shares that arrived, with
+  `--usdc <all it really cost, taker fee included>`; a SELL whose pnl was logged before its fee was known takes
+  `--fee <the taker fee it really paid>`). `status` lists the fills being checked.
+  V2 taker fees (pUSD) are part of a BUY's cost and of the daily spend; a fee known only after the pnl was logged is
+  written as a `late_fee` (or `pnl_correction`) line — when summing pnl from the log, add its exact `pnlMicro` (1e-6 USD;
+  `pnl` is rounded to the cent) and count each such `eventId` once (a crash at the wrong moment can repeat a line).
   Known limits: a fill booked before a partial exit keeps the exit's cost split as it was (only the position's average
   cost is corrected), and a partial fill whose order answer was never read goes to the operator after a day (Polymarket
-  does not report an order's total once it is done).
+  does not report an order's total once it is done). A late taker fee is split between the shares still held and those
+  sold per share (not per trade price), and a market resolved while a BUY on it was still settling logs its payout over
+  the shares on the books (the line says `includesUnsettled`; it is not corrected if fewer or more shares then settle).
+  A SELL still settling while upgrading from 1.1.0 keeps the pnl 1.1.0 logged for it (without its V2 taker fee). A trade's
+  fee is worked out from the market's schedule to 1e-6 USD: what Polymarket charged (5 decimals) may differ by up to
+  $0.00001 a trade (spending limits hold either way). A manual BUY release for more shares than were booked puts its whole
+  fee on the shares still held (sold ones get no `late_fee`). The bot's own fee lookups wait 3 s at most and pause for a
+  minute after a failure (orders then reserve the most a fee can be), but Polymarket's client library still reads the
+  market itself when it signs a SELL.
   **Before downgrading below 1.1.0**: stop the bot, run `status` with 1.1.0 on the same config, and settle every order
   still being confirmed and every fill still being checked (expired ones included) — an older release ignores and
   then deletes these records, and with them the protection they give;
@@ -302,7 +314,7 @@ when the account may only close positions.
 | `pmwallets-copytrade run [--config file] [--json]` | Start the bot (`--json`: one JSON log line per event). |
 | `pmwallets-copytrade check [--config file]` | Verify the trading setup without trading: key, subscriptions, account type, balance, restrictions. |
 | `pmwallets-copytrade status [--config file]` | Open positions, today's spend, orders still being confirmed, exits being retried. |
-| `pmwallets-copytrade reconcile [<key> --none \| <key> --filled <shares> --usdc <usdc> \| <key> --release --settled <shares> [--usdc <usdc>]]` | Settle an order the bot could not verify by itself; `--release` ends the hold of a fill still unsettled after a day once you have checked how many shares really settled. Run with the bot stopped. |
+| `pmwallets-copytrade reconcile [<key> --none \| <key> --filled <shares> --usdc <usdc> \| <key> --release --settled <shares> [--usdc <usdc>] [--fee <usdc>]]` | Settle an order the bot could not verify by itself; `--release` ends the hold of a fill still unsettled after a day once you have checked how many shares really settled. Run with the bot stopped. |
 | `pmwallets-copytrade diagnose [--config file]` | Write `pmw-diagnose-<time>.json.gz` for support (no keys; see above). |
 | `pmwallets-copytrade --version` | Print the version. |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | Honoured for the PMWallets API, the WebSocket and the Polymarket CLOB. |

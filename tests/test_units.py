@@ -32,3 +32,9 @@ def test_clamp():
 def test_fill_ts_is_utc():
     assert parse_fill_ts("2026-09-16 14:02:11") == datetime(2026, 9, 16, 14, 2, 11, tzinfo=timezone.utc).timestamp() * 1000
     assert math.isnan(parse_fill_ts("garbage"))
+
+
+def test_shell_quote_passes_an_order_key_on_as_one_word():
+    from pmwallets_copytrade.units import shell_quote
+    assert shell_quote("buy|137:1:0xh:0xtx:1") == "'buy|137:1:0xh:0xtx:1'"
+    assert shell_quote("sell|a'b|0#s2") == "'sell|a'\\''b|0#s2'"

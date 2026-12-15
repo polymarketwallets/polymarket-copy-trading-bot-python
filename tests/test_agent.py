@@ -26,6 +26,9 @@ V2_TOKEN = str((1 << 248) | (5 << 120) | (2 << 104) | 1)  # binary module, arity
 
 
 class FakeEx:
+    async def fee_rate(self, condition_id):
+        return None  # fee-free unless a test says otherwise
+
     def __init__(self):
         self.can_trade = True
         self.market_ = Market(conditionId="CID", question="Will it?", closed=False, active=True, acceptingOrders=True, version="v1",
@@ -113,6 +116,91 @@ def test_validate_order_takes_exactly_one_size_per_side_and_prices_strictly_betw
         validate_order(buy(key="😀" * 151))
     with pytest.raises(ValueError, match="key"):
         validate_order(buy(key="﻿ 　"))
+
+
+async def test_a_large_buy_at_a_tiny_price_never_costs_more_than_usdc_with_its_fee():
+    from pmwallets_copytrade.polymarket import FeeRate
+    cfg = cfg_of("live")
+    ex = FakeEx()
+
+    async def known(cid):
+        return FeeRate(0.05, 1.0)
+    ex.fee_rate = known
+    ex.book = Book(tokenId=TOKEN, asks=[Level(to_micro("0.001"), to_micro("10000000"))], bids=ex.book.bids, tickSize=to_micro("0.001"), minOrderSize=0)
+    r = await place_order(cfg, ex, buy(usdc=1049), keys_of(cfg))
+    s = ex.sent[0]
+    assert r["maxCost"] <= 1049
+    assert s["shares"] > to_micro(990_000)
+    fee = (s["shares"] * 50_000 // 1_000_000) * 1_000 // 1_000_000 * 999_000 // 1_000_000
+    assert s["shares"] * s["limit"] // 1_000_000 + fee <= to_micro(1049)
+
+
+async def test_dry_run_with_unreadable_fee_rate_says_fee_estimated():
+    cfg = cfg_of("dry-run")
+    ex = FakeEx()
+
+    async def boom(cid):
+        raise RuntimeError("HTTP 502")
+    ex.fee_rate = boom
+    r = await place_order(cfg, ex, buy(usdc=10), keys_of(cfg))
+    assert r["status"] == "dry_run" and r.get("feeEstimated") is True
+
+
+async def test_a_live_sell_is_sent_without_waiting_for_a_fee_lookup():
+    cfg = cfg_of("live")
+    ex = FakeEx()
+    asked = {"n": 0}
+
+    async def rate(cid):
+        asked["n"] += 1
+        return None
+    ex.fee_rate = rate
+    await place_order(cfg, ex, OrderRequest(side="sell", token_id=TOKEN, shares=5), keys_of(cfg))
+    assert asked["n"] == 0
+
+
+async def test_a_fee_that_could_not_be_read_is_said_unknown_not_zero():
+    cfg = cfg_of("live")
+    ex = FakeEx()
+
+    async def result(side, shares, limit):
+        return OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, feeUnknown=True)
+    ex.result = result
+    r = await place_order(cfg, ex, buy(usdc=10), keys_of(cfg))
+    assert r["status"] == "filled" and r.get("feeUnknown") is True and "fee" not in r and r.get("settlement") == "pending"
+    ex2 = FakeEx()
+
+    async def settled(side, shares, limit):
+        return OrderOutcome("o2", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, feeUnknown=True, sharesSettled=True)
+    ex2.result = settled
+    r2 = await place_order(cfg, ex2, buy(usdc=10), keys_of(cfg))
+    assert r2.get("feeUnknown") is True and "settlement" not in r2  # every share settled, only the fee unread: not pending
+
+
+def test_walk_book_charges_the_fee_level_by_level():
+    from pmwallets_copytrade.polymarket import FeeRate
+    asks = [Level(to_micro("0.2"), to_micro("10")), Level(to_micro("0.8"), to_micro("10"))]
+    assert walk_book(asks, "buy", to_micro("0.8"), to_micro("20"), FeeRate(0.05, 1.0)) == {"shares": to_micro("20"), "usdc": to_micro("10"), "fee": to_micro("0.16")}
+
+
+async def test_a_buy_usdc_ceiling_holds_its_taker_fee_too():
+    from pmwallets_copytrade.polymarket import FeeRate
+    cfg = cfg_of("live")
+
+    async def known(cid):
+        return FeeRate(0.05, 1.0)
+
+    async def unreadable(cid):
+        raise RuntimeError("HTTP 502")
+    for rate, label in [(known, "known"), (unreadable, "unreadable")]:
+        ex = FakeEx()
+        ex.fee_rate = rate
+        r = await place_order(cfg, ex, buy(usdc=10), keys_of(cfg))
+        s = ex.sent[0]
+        fee = (s["shares"] * 50_000 // 1_000_000) * 400_000 // 1_000_000 * 600_000 // 1_000_000 if label == "known" else s["shares"] * 50_000 // 1_000_000
+        assert s["shares"] * s["limit"] // 1_000_000 + fee <= to_micro("10")
+        assert s["shares"] < to_micro(25)
+        assert r["maxCost"] <= 10
 
 
 async def test_a_buy_never_costs_more_than_usdc_sized_at_the_limit_sent_once_as_fill_or_kill():

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -21,7 +22,7 @@ import httpx
 from .config import PolymarketConfig
 from .secrets import add_secret
 from .log import Logger
-from .units import UNIT, clamp_limit, from_micro, round_buy_shares, round_sell_shares, to_micro
+from .units import UNIT, buy_share_step, clamp_limit, from_micro, round_buy_shares, round_sell_shares, to_micro
 
 
 @dataclass
@@ -80,8 +81,8 @@ class OrderOutcome:
     toldShares: int = 0  # filled: the most shares seen matched — the response's own figure, or the first lookup's (FAILED included)
     # filled: the shares the first lookup showed matched (FAILED included) — exact history, not a figure to round
     observedShares: int = 0
-    # filled: what the first lookup showed CONFIRMED — (gross shares, net of fee shares, usdc)
-    confirmed: Optional[tuple[int, int, int]] = None
+    # filled: what the first lookup showed CONFIRMED — (gross shares, net of fee shares, usdc, pUSD taker fee)
+    confirmed: Optional[tuple[int, int, int, int]] = None
     # filled: the response gave no figures, so nothing says how much matched in all — the history may still be short
     totalUnknown: bool = False
     # none: its trades were seen FAILED — they may still turn CONFIRMED, so the order must not be given up as unfilled
@@ -93,6 +94,11 @@ class OrderOutcome:
     sentShares: Optional[int] = None
     # filled SELL: (shares, usdc) actually seen filled, when the books take off more (see bookable) — what a caller is shown
     observed: Optional[tuple[int, int]] = None
+    # (added in 1.1.1, after the fields above so positional callers keep working)
+    # filled: the market's taker fee could not be read — the fees above are 0, not known
+    feeUnknown: bool = False
+    # filled, unconfirmed: every share CONFIRMED as told — only its fee is open
+    sharesSettled: bool = False
 
 
 @dataclass
@@ -100,6 +106,7 @@ class Settled:
     shares: int = 0
     usdc: int = 0
     feeShares: int = 0
+    feeUsdc: int = 0
 
 
 @dataclass
@@ -121,6 +128,8 @@ class TradeFill:
     # shares (and their USDC) in trades whose settlement FAILED — not counted above, but a FAILED can still turn CONFIRMED
     failedShares: int = 0
     failedUsdc: int = 0
+    # the market's fee could not be read: the fees above are 0, not known — nothing may be booked as the whole cost
+    feeUnknown: bool = False
 
 
 @dataclass
@@ -301,6 +310,8 @@ class PolymarketGateway:
         self._tick_sizes: dict[str, int] = {}
         self._market_cache: dict[str, tuple[float, Market]] = {}
         self._gamma_ends: dict[str, tuple[float, Optional[str]]] = {}
+        self._fee_rates: dict[str, tuple[float, Optional[FeeRate]]] = {}
+        self._fee_failed_at: dict[str, float] = {}
 
     @property
     def can_trade(self) -> bool:
@@ -562,15 +573,21 @@ class PolymarketGateway:
         first_seen = fill.shares + fill.failedShares if fill is not None else 0
         seen = max(told, first_seen)
         unconfirmed = True
+        shares_settled = False
         if fill is not None and fill.shares > 0:
             # a FAILED trade beside the others can still turn CONFIRMED, and a history showing less than the response said
             # may not show every trade yet: neither is settled — and with no figure in the response nothing says the history
             # shows every trade yet
-            unconfirmed = told == 0 or fill.confirmed.shares < fill.shares or fill.failedShares > 0 or told > fill.shares + fill.failedShares + SHARE_SLACK
+            # (nor is one whose fee could not be read: the watch books the fee when it can)
+            shares_open = told == 0 or fill.confirmed.shares < fill.shares or fill.failedShares > 0 or told > fill.shares + fill.failedShares + SHARE_SLACK
+            unconfirmed = shares_open or fill.feeUnknown
+            # every share CONFIRMED and as told: only the fee is open
+            shares_settled = not shares_open and fill.feeUnknown
         else:
             # trade history can lag the match; take the response's own amounts (settlement still to be seen)
             if told > 0:
-                fill = TradeFill(shares=told, usdc=to_micro(making if side == "buy" else taking), orderIds=[order_id])
+                # (its fee is not in the response: unknown, not 0 — the watch reads it with the trades)
+                fill = TradeFill(shares=told, usdc=to_micro(making if side == "buy" else taking), orderIds=[order_id], feeUnknown=True)
             elif str(resp.get("status") or "").lower() == "matched":
                 # matched, but no figure and no trade to read yet: how much is not known — the order stays open (a match was
                 # seen, so an empty lookup never gives it up) and is booked from the history when it shows
@@ -581,9 +598,9 @@ class PolymarketGateway:
         fill = bookable(fill, side, told)
         net = fill.shares - fill.feeShares if side == "buy" else fill.shares
         return OrderOutcome(orderId=order_id, status="filled", shares=fill.shares, usdc=fill.usdc, feeUsdc=fill.feeUsdc, netShares=net, unconfirmed=unconfirmed,
-                            toldShares=seen if unconfirmed else 0, totalUnknown=unconfirmed and told == 0,
+                            toldShares=seen if unconfirmed else 0, totalUnknown=unconfirmed and told == 0, feeUnknown=unconfirmed and seen_fill.feeUnknown, sharesSettled=unconfirmed and shares_settled,
                             observedShares=first_seen if unconfirmed else 0,
-                            confirmed=(fill.confirmed.shares, fill.confirmed.shares - fill.confirmed.feeShares, fill.confirmed.usdc)
+                            confirmed=(fill.confirmed.shares, fill.confirmed.shares - fill.confirmed.feeShares, fill.confirmed.usdc, fill.confirmed.feeUsdc)
                             if unconfirmed and fill.confirmed is not None and fill.confirmed.shares > 0 else None,
                             observed=(seen_fill.shares, seen_fill.usdc) if fill.shares != seen_fill.shares else None)
 
@@ -594,7 +611,75 @@ class PolymarketGateway:
         from py_clob_client_v2 import TradeParams
 
         trades = await asyncio.to_thread(clob.get_trades, TradeParams(market=condition_id, after=int(since_ms // 1000)), False)
-        return attribute_fills(trades if isinstance(trades, list) else [], order_id, since_ms, match)
+        rows = trades if isinstance(trades, list) else []
+        seen = attribute_fills(rows, order_id, since_ms, match)
+        # the fee is read only when there is something to charge it on: what the history shows (all FAILED, nothing,
+        # candidates) is never lost to a fee lookup. One that cannot be read fails the lookup (retried, as any): a guess
+        # must never reach the books.
+        # (a pre-V2 trade's fee is in its own figures, fee_rate_bps: nothing to read for it)
+        if not order_id or seen.shares == 0 or seen.feeShares > 0:
+            return seen
+        # what the history shows is kept either way: a fee that cannot be read is said, not guessed (callers wait for it)
+        try:
+            fee = await self.fee_rate(condition_id)
+        except Exception:
+            return replace(seen, feeUnknown=True)
+        return attribute_fills(rows, order_id, since_ms, match, fee)
+
+    async def fee_rate(self, condition_id: str) -> Optional[FeeRate]:
+        """The market's taker fee (see FeeRate), cached an hour; None = fee-free."""
+        hit = self._fee_rates.get(condition_id)
+        if hit and time.time() * 1000 - hit[0] < 3_600_000:
+            return hit[1]
+        # (a lookup that just failed is not waited on again for a minute: an unreachable fee service must not hold up exits —
+        # the callers already treat it as unknown: the most it can be reserved, the fee booked later)
+        # (and a fee service that did not answer is not waited on for any market: '*')
+        for k in ("*", condition_id):
+            failed = self._fee_failed_at.get(k)
+            if failed is not None and time.time() * 1000 - failed < FEE_LOOKUP_BACKOFF_MS:
+                raise RuntimeError(f"/clob-markets/{condition_id}: {'the fee service' if k == '*' else 'its lookup'} failed under a minute ago")
+        try:
+            return await self._read_fee_rate(condition_id)
+        except Exception:
+            self._fee_failed_at[condition_id] = time.time() * 1000
+            raise
+
+    async def _read_fee_rate(self, condition_id: str) -> Optional[FeeRate]:
+        try:
+            m = await asyncio.wait_for(self._get_json(f"/clob-markets/{condition_id}"), FEE_LOOKUP_TIMEOUT_S)
+        except Exception:
+            self._fee_failed_at["*"] = time.time() * 1000
+            raise
+        # only this market's own record says anything (`c` is its condition id): anything else is unreadable
+        if not isinstance(m, dict) or not isinstance(m.get("c"), str) or m["c"].lower() != condition_id.lower():
+            raise RuntimeError(f"/clob-markets/{condition_id}: not this market")
+        # no `fd` = fee-free; an `fd` (or its `e`) that is there but null is unreadable, not a default
+        if "fd" in m and (m["fd"] is None or (isinstance(m["fd"], dict) and "e" in m["fd"] and m["fd"]["e"] is None)):
+            raise RuntimeError(f"/clob-markets/{condition_id}: unreadable fee")
+        fd = m.get("fd")
+        fee: Optional[FeeRate] = None
+        if "fd" in m:
+            # a number, or a numeric string: anything else (None, '', True, a list) is unreadable, not zero
+            def num(v: Any) -> float:
+                if isinstance(v, bool):
+                    return math.nan
+                if isinstance(v, (int, float)):
+                    return float(v)
+                if isinstance(v, str) and re.fullmatch(r"\s*\d+(\.\d+)?([eE][-+]?\d+)?\s*", v):
+                    return float(v)
+                return math.nan
+            if not isinstance(fd, dict):
+                raise RuntimeError(f"/clob-markets/{condition_id}: unreadable fee")
+            r = num(fd.get("r"))
+            # a missing exponent is 0, as in Polymarket's own client (fee = shares × r × (p(1 − p))^e)
+            e = 0.0 if "e" not in fd else num(fd.get("e"))
+            if not (math.isfinite(r) and r >= 0 and math.isfinite(e) and e >= 0):
+                raise RuntimeError(f"/clob-markets/{condition_id}: unreadable fee")
+            fee = FeeRate(r, e) if r > 0 else None
+        self._fee_rates[condition_id] = (time.time() * 1000, fee)
+        self._fee_failed_at.pop(condition_id, None)
+        self._fee_failed_at.pop("*", None)
+        return fee
 
     @staticmethod
     async def _read(fn: Any, *args: Any) -> Any:
@@ -689,7 +774,117 @@ def bookable(f: TradeFill, side: str, expected: int = 0) -> TradeFill:
     return f if shares == f.shares else replace(f, shares=shares, usdc=usdc)
 
 
-def _add(out: TradeFill, t: dict[str, Any]) -> None:
+@dataclass
+class FeeRate:
+    """A market's taker fee (CLOB `/clob-markets/{conditionId}` → `fd`: `r` rate, `e` exponent): since CLOB V2 it is charged
+    in pUSD, never in shares, and no trade record carries it (`fee_rate_bps` is always 0) — fee = shares × r × (p(1 − p))^e,
+    checked against on-chain fees 2026-12-15. No `fd` = fee-free."""
+    r: float
+    e: float = 1.0
+
+
+# the highest taker rate on Polymarket's schedule: what a fee that cannot be read is taken to be (never too little)
+# (the exponent 0: (p(1 − p))^e is at most 1 — the bound holds whatever exponent the market has)
+MAX_TAKER_FEE = FeeRate(0.05, 0.0)
+
+
+def taker_fee_bound(size: int, limit: int, fee: Optional[FeeRate]) -> int:
+    """the most a BUY of `size` at `limit` or better can pay in fee: p(1 − p) peaks at 0.5 — rounded UP, the rate too
+    (each trade's own fee is rounded down, its rate too): split into any number of trades, it never costs more"""
+    price = min(limit, UNIT // 2)
+    if fee is None or not fee.r > 0 or size <= 0 or price <= 0:
+        return 0
+    r = _rate_units(fee.r, "up")
+    if fee.e == 1:
+        return -(-(size * r * price * (UNIT - price)) // (RATE_UNIT * UNIT * UNIT))
+    if fee.e == 0:
+        return -(-(size * r) // RATE_UNIT)
+    p = price / 1e6
+    usd = size / 1e6 * fee.r * (p * (1 - p)) ** fee.e
+    return math.ceil(usd * 1e6) + 1 if math.isfinite(usd) and usd > 0 else 0  # (+1: float rounding)
+
+
+# a rate in 1e-12 (exact when the number is, else rounded the way asked): fees are worked in whole numbers
+RATE_UNIT = 1_000_000_000_000
+
+
+def _rate_units(r: float, direction: str) -> int:
+    x = r * 1e12
+    n = round(x)
+    return int(n) if abs(x - n) < 1e-3 else (math.ceil(x) if direction == "up" else math.floor(x))
+
+
+# What the exchange rounds a trade's fee to (5 decimals, its documentation says — to which side, it does not): the size
+# of a BUY leaves room for that much rounding, a cent in all, beyond the most its fee can be.
+FEE_ROUNDING_SLACK = 10_000
+
+
+# a fee lookup waits this long at most, and one that failed is not tried again for FEE_LOOKUP_BACKOFF_MS
+FEE_LOOKUP_TIMEOUT_S = 3.0
+FEE_LOOKUP_BACKOFF_MS = 60_000
+
+
+def taker_fee_most_for_price(size: int, price: int, fee: Optional[FeeRate]) -> Optional[int]:
+    """What a price says of a fee, at the fee's own precision: trades of `size` shares costing `price` in all take at most
+    r·c·(1 − c/n) when e = 1 (p(1 − p) is concave), r·c when e > 1 — rounded UP; None when it says nothing (e < 1)."""
+    if fee is None or not fee.r > 0 or fee.e < 1 or size <= 0:
+        return None
+    r = _rate_units(fee.r, "up")
+    if fee.e == 1:
+        return -(-(r * price * max(size - price, 0)) // (RATE_UNIT * size))
+    return -(-(r * price) // RATE_UNIT)
+
+
+def taker_fee_least_for_price(price: int, limit: int, fee: Optional[FeeRate]) -> Optional[int]:
+    """and at least, when e = 1, every trade at or under `limit`: r·c·(1 − limit) — rounded DOWN; None when it says nothing"""
+    if fee is None or not fee.r > 0 or fee.e != 1 or limit <= 0 or limit >= UNIT:
+        return None
+    return _rate_units(fee.r, "down") * price * (UNIT - limit) // (RATE_UNIT * UNIT)
+
+
+def taker_fee_at(size: int, price: int, fee: Optional[FeeRate]) -> int:
+    """the fee of `size` shares at exactly `price`, rounded UP (the rate too): what a trade there can take at most"""
+    if fee is None or not fee.r > 0 or size <= 0 or price <= 0 or price >= UNIT:
+        return 0
+    if fee.e == 1:
+        return -(-(size * _rate_units(fee.r, "up") * price * (UNIT - price)) // (RATE_UNIT * UNIT * UNIT))
+    return taker_fee_bound(size, price, fee)
+
+
+def shares_within(budget: int, limit: int, fee: Optional[FeeRate]) -> int:
+    """the most shares on the BUY grid at `limit` whose price and most taker fee fit `budget` (all 1e-6): searched, exact"""
+    if budget <= 0 or limit <= 0:
+        return 0
+    step = buy_share_step(limit)
+
+    def cost(n: int) -> int:
+        f = taker_fee_bound(n, limit, fee)
+        return n * limit // UNIT + f + (FEE_ROUNDING_SLACK if f > 0 else 0)
+    lo, hi = 0, budget * UNIT // limit // step
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if cost(mid * step) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * step
+
+
+def taker_fee(size: int, price: int, fee: Optional[FeeRate]) -> int:
+    """the taker fee in pUSD (1e-6) for `size` shares at `price` (both 1e-6)"""
+    if fee is None or not fee.r > 0 or size <= 0 or price <= 0 or price >= UNIT:
+        return 0
+    r = _rate_units(fee.r, "down")
+    if fee.e == 1:
+        return size * r * price * (UNIT - price) // (RATE_UNIT * UNIT * UNIT)
+    if fee.e == 0:
+        return size * r // RATE_UNIT
+    p = price / 1e6
+    usd = size / 1e6 * fee.r * (p * (1 - p)) ** fee.e
+    return math.floor(usd * 1e6) if math.isfinite(usd) and usd > 0 else 0  # (down: the bound rounds up)
+
+
+def _add(out: TradeFill, t: dict[str, Any], fee: Optional[FeeRate] = None) -> None:
     """Count one trade; a FAILED one moved nothing and only goes into failedShares."""
     size = to_micro(t["size"])
     settlement = trade_settlement(t.get("status"))
@@ -698,19 +893,22 @@ def _add(out: TradeFill, t: dict[str, Any]) -> None:
         out.failedShares += size
         out.failedUsdc += size * price // UNIT
         return
-    # BUY taker fees are charged in shares: size × fee_rate_bps / 10000, converted at the fill price
+    # a legacy (CTF V1) BUY paid its fee in shares, at fee_rate_bps; since V2 that is always 0 and the taker pays in pUSD
     fee_shares = size * int(t.get("fee_rate_bps") or 0) // 10_000
     out.shares += size
     out.usdc += size * price // UNIT
     out.feeShares += fee_shares
-    out.feeUsdc += fee_shares * price // UNIT
+    pusd_fee = 0 if fee_shares > 0 else taker_fee(size, price, fee)
+    out.feeUsdc += fee_shares * price // UNIT if fee_shares > 0 else pusd_fee
     if settlement == "confirmed":
         out.confirmed.shares += size
         out.confirmed.usdc += size * price // UNIT
         out.confirmed.feeShares += fee_shares
+        out.confirmed.feeUsdc += pusd_fee
 
 
-def attribute_fills(trades: list[dict[str, Any]], order_id: Optional[str], since_ms: float, match: Optional[OrderMatch] = None) -> TradeFill:
+def attribute_fills(trades: list[dict[str, Any]], order_id: Optional[str], since_ms: float, match: Optional[OrderMatch] = None,
+                    fee: Optional[FeeRate] = None) -> TradeFill:
     """Our fills for one order, from our own trade history.
 
     Known order id: every trade whose taker_order_id is it. Unknown id (the post never answered): nothing is
@@ -724,7 +922,7 @@ def attribute_fills(trades: list[dict[str, Any]], order_id: Optional[str], since
         oid = order_id.lower()
         for t in trades:
             if str(t.get("taker_order_id") or "").lower() == oid:
-                _add(out, t)
+                _add(out, t, fee)  # our orders are takers (FOK/FAK): each of their trades pays the market's taker fee
         if out.shares > 0:
             out.orderIds.append(oid)
         return out

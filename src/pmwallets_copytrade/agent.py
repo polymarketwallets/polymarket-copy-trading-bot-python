@@ -23,7 +23,7 @@ from typing import Any, Optional, Protocol
 import httpx
 
 from .config import Config
-from .polymarket import Book, Level, Market, OrderOutcome, id_kind, market_protocol
+from .polymarket import FEE_ROUNDING_SLACK, MAX_TAKER_FEE, Book, FeeRate, Level, Market, OrderOutcome, id_kind, market_protocol, shares_within, taker_fee, taker_fee_bound
 from .units import UNIT, clamp_limit, from_micro, round_buy_shares, round_sell_shares
 from .secrets import redact
 
@@ -275,10 +275,21 @@ def _duplicate_of(prev: dict[str, Any], req: OrderRequest, mode: str) -> dict[st
     return {**prev, "duplicate": True}
 
 
-def walk_book(levels: list[Level], side: str, limit: int, shares: int) -> dict[str, int]:
-    """what crossing `levels` up to `limit` would fill, level by level (a dry run's answer)"""
+def _buy_most(shares: int, limit: int, fee: Optional[FeeRate]) -> int:
+    """the most a BUY can cost: at the limit, with the most its fee can be and the room the exchange's rounding of it takes"""
+    f = taker_fee_bound(shares, limit, fee)
+    return shares * limit // UNIT + f + (FEE_ROUNDING_SLACK if f > 0 else 0)
+
+
+_NO_FEE = object()
+
+
+def walk_book(levels: list[Level], side: str, limit: int, shares: int, fee: Any = _NO_FEE) -> dict[str, int]:
+    """what crossing `levels` up to `limit` would fill, level by level (a dry run's answer) — with `fee`, the taker fee
+    level by level too, as each trade is charged (it is not linear in the price)"""
     left = shares
     usdc = 0
+    paid = 0
     for lv in levels:
         if left <= 0:
             break
@@ -286,8 +297,10 @@ def walk_book(levels: list[Level], side: str, limit: int, shares: int) -> dict[s
             break
         take = lv.size if lv.size < left else left
         usdc += take * lv.price // UNIT
+        if fee is not _NO_FEE:
+            paid += taker_fee(take, lv.price, fee)
         left -= take
-    return {"shares": shares - left, "usdc": usdc}
+    return {"shares": shares - left, "usdc": usdc, **({"fee": paid} if fee is not _NO_FEE else {})}
 
 
 _DECIMAL = re.compile(r"^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$")
@@ -352,6 +365,18 @@ async def place_order(cfg: Config, ex: AgentExchange, req: OrderRequest, keys: O
     if not proto["ok"]:
         return refuse(proto["reason"])
     book = await ex.orderbook(req.token_id)
+    # a V2 taker fee is paid in pUSD on top of the price: a BUY's ceiling holds it too (unreadable: the most it can be)
+    # (a gateway that cannot read it: unknown, not free)
+    fee_rate: Optional[FeeRate] = MAX_TAKER_FEE
+    fee_known = False
+    # (read only where it is used — a BUY's size, a dry run's figures: a live SELL is sent at once, its fee read with its fills)
+    if req.side == "sell" and mode != "dry-run":
+        fee_rate, fee_known = None, True
+    elif hasattr(ex, "fee_rate"):
+        try:
+            fee_rate, fee_known = await ex.fee_rate(condition_id), True  # type: ignore[attr-defined]
+        except Exception:
+            fee_rate, fee_known = MAX_TAKER_FEE, False
 
     if req.side == "buy":
         ask = book.asks[0].price if book.asks else None
@@ -365,7 +390,12 @@ async def place_order(cfg: Config, ex: AgentExchange, req: OrderRequest, keys: O
             return refuse(f"best ask {js_str(from_micro(ask))} is above maxPrice {js_str(req.max_price if req.max_price is not None else from_micro(ask))}{grid}")
         # usdc is a ceiling: sized at the limit, the order cannot cost more than it whatever it matches — so a maxPrice
         # well above the ask buys fewer shares (usdc / maxPrice); a maxPrice near the ask spends close to usdc
-        shares = round_buy_shares(micro_toward(req.usdc, "down") * UNIT // limit if req.usdc is not None else micro_toward(req.shares, "down"), limit)
+        # — and the taker fee on top: the shares are sized so price and the most their fee can be stay within usdc
+        if req.usdc is not None:
+            # the largest size on the market's grid whose cost at the limit and most fee fit: a search, not an estimate
+            shares = shares_within(micro_toward(req.usdc, "down"), limit, fee_rate)
+        else:
+            shares = round_buy_shares(micro_toward(req.shares, "down"), limit)
         if shares <= 0:
             return refuse("the amount is too small for one share at this price")
         if book.minOrderSize and shares < book.minOrderSize:
@@ -394,14 +424,19 @@ async def place_order(cfg: Config, ex: AgentExchange, req: OrderRequest, keys: O
         shares = round_sell_shares(want)
         if shares <= 0:
             return refuse("the account holds none of this outcome")
+    # never more than the caller allowed, whatever the arithmetic above did
+    if req.side == "buy" and req.usdc is not None and _buy_most(shares, limit, fee_rate) > micro_toward(req.usdc, "down"):
+        return refuse("the amount cannot cover one share and its taker fee at this price")
     asked: dict[str, Any] = {"limitPrice": from_micro(limit), "sharesAsked": from_micro(shares),
-                             **({"maxCost": from_micro(shares * limit // UNIT)} if req.side == "buy" else {})}
+                             **({"maxCost": from_micro(_buy_most(shares, limit, fee_rate))} if req.side == "buy" else {})}
 
     if mode == "dry-run":
-        sim = walk_book(book.asks if req.side == "buy" else book.bids, req.side, limit, shares)
+        sim = walk_book(book.asks if req.side == "buy" else book.bids, req.side, limit, shares, fee_rate)
         # a FOK BUY that cannot fill completely fills nothing
-        got = {"shares": 0, "usdc": 0} if req.side == "buy" and sim["shares"] < shares else sim
+        got = {"shares": 0, "usdc": 0, "fee": 0} if req.side == "buy" and sim["shares"] < shares else sim
+        sim_fee = got.get("fee", 0)
         return {**base, **asked, "status": "dry_run", "shares": from_micro(got["shares"]), "usdc": from_micro(got["usdc"]),
+                **({"fee": from_micro(sim_fee)} if sim_fee > 0 else {}), **({} if fee_known else {"feeEstimated": True}),
                 "avgPrice": (got["usdc"] * UNIT // got["shares"]) / 1e6 if got["shares"] > 0 else None,
                 "note": "dry-run: simulated against the current book, nothing was sent" if got["shares"] > 0
                 else "dry-run: the book could not fill this at the limit (a real order would match nothing); nothing was sent"}
@@ -426,10 +461,12 @@ async def place_order(cfg: Config, ex: AgentExchange, req: OrderRequest, keys: O
     result: dict[str, Any] = {
         **base, **asked, "status": r.status,
         **({"orderId": r.orderId} if r.orderId else {}),
-        **({"shares": from_micro(got_shares), "usdc": from_micro(seen_usdc), "fee": from_micro(r.feeUsdc),
+        # (a fee that could not be read is not 0: said as unknown)
+        **({"shares": from_micro(got_shares), "usdc": from_micro(seen_usdc), **({"feeUnknown": True} if r.feeUnknown else {"fee": from_micro(r.feeUsdc)}),
             "avgPrice": (seen_usdc * UNIT // seen_shares) / 1e6 if seen_shares > 0 else None} if r.status == "filled" else {}),
         # filled, but not every trade is CONFIRMED on chain yet: settlement can still fail, and then nothing moved
-        **({"settlement": "pending"} if r.status == "filled" and r.unconfirmed else {}),
+        # (every share settled, only the fee unread: settled — its fee is said unknown above, not its settlement)
+        **({"settlement": "pending"} if r.status == "filled" and r.unconfirmed and not r.sharesSettled else {}),
         **({"reason": r.reason} if r.reason else {}),
         **({"settlement": "pending", "verify": True, "note": MATCHED_NOTE} if r.status == "none" and (r.sawFailed or r.sawMatched)
            else {"verify": True, "note": VERIFY_NOTE} if r.status == "unknown" or r.recheck else {}),

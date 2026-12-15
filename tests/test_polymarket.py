@@ -7,7 +7,7 @@ from py_clob_client_v2.exceptions import PolyApiException
 
 from pmwallets_copytrade.config import PolymarketConfig
 from pmwallets_copytrade.polymarket import (
-    CONDITIONAL_V2, EXCHANGE_V3, MAX_ALLOWANCE, Market, OrderMatch, PolymarketGateway, Settled, approval_state, attribute_fills, classify_post,
+    CONDITIONAL_V2, EXCHANGE_V3, MAX_ALLOWANCE, Market, OrderMatch, OrderOutcome, PolymarketGateway, Settled, approval_state, attribute_fills, classify_post,
     exchange_v3_approval, id_kind, market_protocol, order_asset, trade_settlement,
 )
 from pmwallets_copytrade.units import to_micro
@@ -259,7 +259,7 @@ def test_a_failed_trade_moved_nothing():
     f = attribute_fills([T(status="CONFIRMED"), T(size="5", status="MATCHED"), T(size="7", status="FAILED")], "0xa", 0)
     assert f.shares == to_micro(15)
     assert f.usdc == to_micro("7.5")
-    assert f.confirmed == Settled(to_micro(10), to_micro(5), 0)
+    assert f.confirmed == Settled(to_micro(10), to_micro(5), 0, 0)
     assert f.failedShares == to_micro(7)
     only = attribute_fills([T(status="FAILED")], "0xa", 0)
     assert only.shares == 0 and only.orderIds == []
@@ -448,6 +448,10 @@ async def test_gives_up_on_a_slow_gamma_as_a_whole_not_per_phase(monkeypatch):
 # ── reading what an order did (settle)
 def settle_gw(trades, post=None):
     g, clob = routing_gw()
+
+    async def fee_free(path):
+        return {"c": path.split("/")[-1]}  # this market, fee-free
+    g._get_json = fee_free
     clob.get_trades = lambda params, only_first_page=False: trades
     if post is not None:
         clob.post_order = lambda signed, order_type: post
@@ -468,7 +472,7 @@ async def test_settle_booked_at_the_match_and_unconfirmed_until_every_trade_is_c
 async def test_settle_confirmed_beside_failed_is_not_settled():
     r = await settle_gw([_tr(size="4", status="CONFIRMED"), _tr(size="6", status="FAILED")]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
     assert (r.status, r.shares, r.unconfirmed) == ("filled", to_micro(4), True)
-    assert (r.observedShares, r.confirmed) == (to_micro(10), (to_micro(4), to_micro(4), to_micro(2)))
+    assert (r.observedShares, r.confirmed) == (to_micro(10), (to_micro(4), to_micro(4), to_micro(2), 0))
 
 
 async def test_settle_history_showing_less_than_the_response_is_not_settled():
@@ -510,6 +514,124 @@ async def test_settle_filled_unsettled_without_order_id():
     assert (r.status, r.orderId, r.unconfirmed) == ("filled", "", True)
 
 
+def test_taker_fee_matches_what_polymarket_charged():
+    from pmwallets_copytrade.polymarket import FeeRate, taker_fee
+    assert abs(taker_fee(to_micro("5.697"), to_micro("0.33"), FeeRate(0.05)) / 1e6 - 0.06298) < 5e-6  # 2026-12-15 on-chain sample
+    assert taker_fee(to_micro(100), to_micro("0.5"), FeeRate(0.05)) == to_micro("1.25")  # the docs' example
+    assert taker_fee(to_micro(100), to_micro("0.5"), None) == 0  # fee-free market
+    assert abs(taker_fee(to_micro(100), to_micro("0.5"), FeeRate(0.05, 2)) / 1e6 - 0.3125) < 1e-6
+
+
+async def test_fee_unreadable_is_said_not_guessed_and_read_again():
+    g, clob = routing_gw()
+    calls = {"n": 0}
+
+    async def boom(path):
+        calls["n"] += 1
+        raise RuntimeError("HTTP 502")
+    g._get_json = boom
+    clob.get_trades = lambda params, only_first_page=False: [T(taker_order_id="0xo", size="100", price="0.5", status="CONFIRMED")]
+    f = await g.fills_of("0xo", "C", 0)
+    assert (f.shares, f.feeUsdc, f.feeUnknown) == (to_micro(100), 0, True)
+    assert (await g.fills_of("0xo", "C", 0)).feeUnknown and calls["n"] == 1  # (failed under a minute ago: not waited on again)
+    assert (await g.fills_of("0xo", "C2", 0)).feeUnknown and calls["n"] == 1  # (nor for another market: the service did not answer)
+    g._fee_failed_at.clear()  # (a minute on)
+    await g.fills_of("0xo", "C", 0)
+    assert calls["n"] == 2
+    g._fee_failed_at.clear()
+
+    async def back(path):
+        return {"c": "C", "fd": {"r": 0.01, "e": 1}}  # back: the real rate
+    g._get_json = back
+    assert (await g.fills_of("0xo", "C", 0)).feeUsdc == to_micro("0.25")
+
+
+async def test_fee_read_only_when_there_is_something_to_charge():
+    g, clob = routing_gw()
+
+    async def boom(path):
+        raise RuntimeError("HTTP 502")
+    g._get_json = boom
+    clob.get_trades = lambda params, only_first_page=False: [T(taker_order_id="0xo", size="10", price="0.5", status="FAILED")]
+    f = await g.fills_of("0xo", "C", 0)
+    assert (f.shares, f.failedShares) == (0, to_micro(10))
+
+
+def test_fee_bound_rounds_up_so_split_trades_never_add_up_to_more():
+    from pmwallets_copytrade.polymarket import FeeRate, taker_fee, taker_fee_bound
+    for fee in [FeeRate(0.05, 1.0), FeeRate(0.05, 2.0), FeeRate(0.0313, 1.0), FeeRate(0.0100004, 0.0), FeeRate(0.0123454, 0.0), FeeRate(0.05, 0.0)]:
+        piece = to_micro("0.03")
+        total = sum(taker_fee(piece, to_micro("0.5"), fee) for _ in range(100))
+        assert total <= taker_fee_bound(piece * 100, to_micro("0.5"), fee)
+
+
+def test_a_size_within_a_budget_stays_within_it_at_any_rate_precision():
+    from pmwallets_copytrade.polymarket import FeeRate, shares_within, taker_fee
+    for budget, limit, fee in [(to_micro(2000), to_micro("0.01"), FeeRate(0.0100004, 0.0)), (to_micro("51234.5"), to_micro("0.5"), FeeRate(0.0123454, 0.0)),
+                               (to_micro(1049), to_micro("0.001"), FeeRate(0.05, 1.0))]:
+        n = shares_within(budget, limit, fee)
+        assert n > 0
+        assert n * limit // 1_000_000 + taker_fee(n, limit, fee) <= budget
+
+
+def test_the_bounds_a_price_puts_on_a_fee_hold_for_any_mix_of_trades():
+    import random
+    from pmwallets_copytrade.polymarket import FeeRate, taker_fee, taker_fee_at, taker_fee_bound, taker_fee_least_for_price, taker_fee_most_for_price
+    rnd = random.Random(12345)
+    for _ in range(3000):
+        fee = FeeRate(rnd.choice([0.05, 0.02, 0.0123454, 0.0100004, 0.03]), 1.0)
+        limit = rnd.randrange(10_000, 990_000)
+        n = c = f = 0
+        for _k in range(rnd.randrange(1, 5)):
+            p = rnd.randrange(1_000, limit)
+            size = rnd.randrange(0, 5_000) * 10_000 + 10_000
+            n += size
+            c += size * p // 1_000_000
+            f += taker_fee(size, p, fee)
+        assert f <= taker_fee_most_for_price(n, c, fee) + 10  # (trade fees and the price are floored to 1e-6 each)
+        assert f + 10 >= taker_fee_least_for_price(c, limit, fee)
+        assert f <= taker_fee_bound(n, limit, fee) + 10
+        assert c + f <= n * limit // 1_000_000 + taker_fee_at(n, limit, fee) + 10
+
+
+async def test_missing_fee_exponent_is_zero_as_in_polymarkets_own_client():
+    from pmwallets_copytrade.polymarket import FeeRate, taker_fee
+    for fd, want in [({"r": 0.05}, FeeRate(0.05, 0.0)), ({"r": 0.05, "e": 0}, FeeRate(0.05, 0.0)), ({"r": "0.05", "e": "1"}, FeeRate(0.05, 1.0))]:
+        g, _ = routing_gw()
+
+        async def answer(path, fd=fd):
+            return {"c": "C", "fd": fd}
+        g._get_json = answer
+        assert await g.fee_rate("C") == want
+    assert taker_fee(to_micro(100), to_micro("0.5"), FeeRate(0.05, 0.0)) == to_micro(5)  # shares × r
+
+
+async def test_fee_answer_not_a_market_or_unreadable_rate_is_not_fee_free():
+    g, _ = routing_gw()
+    bad_fds = [{"r": "x"}, {"r": 0.05, "e": -1}, {"r": None, "e": 1}, {"r": ""}, {"r": True}, {"r": []}, {"r": 0.05, "e": None}, None, "x"]
+    for bad in ["<html>maintenance</html>", [], {}, {"c": "OTHER"}] + [{"c": "C", "fd": fd} for fd in bad_fds]:
+        g._fee_rates.clear()
+
+        async def answer(path, bad=bad):
+            return bad
+        g._get_json = answer
+        with pytest.raises(RuntimeError):
+            await g.fee_rate("C")
+
+    async def market(path):
+        return {"c": "C2", "t": []}  # this market, without fd: fee-free
+    g._get_json = market
+    assert await g.fee_rate("C2") is None
+
+
+def test_our_taker_trades_carry_the_fee_legacy_share_fee_kept():
+    from pmwallets_copytrade.polymarket import FeeRate
+    f = attribute_fills([T(size="100", price="0.5")], "0xa", 0, None, FeeRate(0.05))
+    assert (f.shares, f.usdc, f.feeUsdc, f.feeShares) == (to_micro(100), to_micro(50), to_micro("1.25"), 0)
+    legacy = attribute_fills([T(size="100", price="0.5", fee_rate_bps="200")], "0xa", 0, None, FeeRate(0.05))
+    assert (legacy.feeShares, legacy.feeUsdc) == (to_micro(2), to_micro(1))
+
+
 def test_signed_shares():
     from pmwallets_copytrade.polymarket import signed_shares
 
@@ -525,11 +647,27 @@ def test_signed_shares():
         assert signed_shares(bad, "sell") is None
 
 
+async def test_settle_fee_unreadable_is_not_settled():
+    g = settle_gw([_tr(status="CONFIRMED")])
+
+    async def boom(path):
+        raise RuntimeError("HTTP 502")
+    g._get_json = boom
+    r = await g.buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
+    assert (r.status, r.unconfirmed, r.feeUsdc, r.feeUnknown, r.sharesSettled) == ("filled", True, 0, True, True)
+
+
 async def test_settle_from_the_response_alone_is_unconfirmed():
     r = await settle_gw([]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
-    assert (r.status, r.shares, r.unconfirmed) == ("filled", to_micro(10), True)
+    assert (r.status, r.shares, r.unconfirmed, r.feeUnknown) == ("filled", to_micro(10), True, True)
 
 
 async def test_settle_every_trade_failed_books_nothing_not_even_from_the_response():
     r = await settle_gw([_tr(status="FAILED")]).buy_fok(CTF, "C", to_micro("0.5"), to_micro(10))
     assert (r.status, r.shares, r.reason, r.recheck, r.sawFailed) == ("none", 0, "settlement_failed", True, True)
+
+
+def test_order_outcome_keeps_its_positional_order_for_gateways_written_before():
+    # (1.1.1's fields come last: a gateway that builds it positionally still means what it meant)
+    r = OrderOutcome("o", "none", 0, 0, 0, 0, "killed", True, False, 0, 0, None, False, True, 10_000_000)
+    assert (r.sawFailed, r.seenShares, r.feeUnknown, r.sharesSettled) == (True, 10_000_000, False, False)

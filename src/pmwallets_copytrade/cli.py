@@ -19,7 +19,7 @@ from .secrets import add_config_secrets, add_raw_config_secrets, redact, redact_
 from .log import ConsoleLogger, TeeLogger
 from .run import run
 from .state import BotState, InstanceLock
-from .units import fmt_usd, from_micro, js_num, to_micro
+from .units import fmt_usd, from_micro, js_num, shell_quote, to_micro
 
 HELP = """pmwallets-copytrade — copy the Polymarket wallets you follow on PMWallets
 
@@ -27,7 +27,7 @@ HELP = """pmwallets-copytrade — copy the Polymarket wallets you follow on PMWa
   pmwallets-copytrade run [--config config.yaml] [--json]
   pmwallets-copytrade check [--config config.yaml]    verify the trading setup (read-only; places no order)
   pmwallets-copytrade status [--config config.yaml]
-  pmwallets-copytrade reconcile [<key> --none | <key> --filled <shares> --usdc <usdc> | <key> --release --settled <shares> [--usdc <usdc>]] [--config config.yaml]
+  pmwallets-copytrade reconcile [<key> --none | <key> --filled <shares> --usdc <usdc> | <key> --release --settled <shares> [--usdc <usdc>] [--fee <usdc>]] [--config config.yaml]
       settle an order the bot could not verify by itself (see `status`); run it with the bot stopped
   pmwallets-copytrade diagnose [--config config.yaml]
       write pmw-diagnose-<time>.json.gz for support@pmwallets.com: logs, decisions, state and `check`, no keys
@@ -99,7 +99,7 @@ def _iso_ms(ms: float) -> str:
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-async def _reconcile(cfg: Any, key: str, result: Any, release: Optional[int] = None, paid: Optional[int] = None) -> None:
+async def _reconcile(cfg: Any, key: str, result: Any, release: Optional[int] = None, paid: Optional[int] = None, fee: Optional[int] = None) -> None:
     from .engine import CopyEngine
     from .polymarket import PolymarketGateway
     from dataclasses import replace
@@ -108,7 +108,7 @@ async def _reconcile(cfg: Any, key: str, result: Any, release: Optional[int] = N
     st = BotState(cfg.dataDir, cfg.mode)
     engine = CopyEngine(cfg, PolymarketGateway(replace(cfg.polymarket, privateKey=None), log), st, log, None)
     if release is not None:
-        await engine.release_settlement(key, release, paid)
+        await engine.release_settlement(key, release, paid, fee)
     else:
         await engine.reconcile(key, result)
 
@@ -364,10 +364,11 @@ def main(argv: list[str] | None = None) -> None:
                       f"order {p.get('orderId') or '(no id)'}  key {p['key']}" + (f"\n      {nr}" if nr else ""))
             us = st.unsettled()
             if us:
-                print(f"{len(us)} fill(s) booked, settlement on chain not CONFIRMED yet:")
+                print(f"{len(us)} fill(s) booked, settlement on chain not CONFIRMED yet (or only their fee):")
             for u in us:
                 print(f"  {u['side']}  {(u.get('question') or u['conditionId'])[:50]}  {from_micro(int(u['shares'])):.2f} sh booked"
-                      f"{' (EXPIRED: see `reconcile`)' if u.get('expired') else ' (NOT SETTLED AS BOOKED: see the log)' if u.get('alerted') else ''}  order {u['orderId']}  since {_iso_ms(u['bookedAt'])}")
+                      f"{' (shares settled; only its taker fee is still to be read)' if u.get('sharesSettled') else ''}"
+                      f"{' (EXPIRED: see `reconcile`)' if u.get('expired') else ' (NOT SETTLED AS BOOKED: see the log)' if u.get('alerted') and not u.get('sharesSettled') else ''}  order {u['orderId']}  since {_iso_ms(u['bookedAt'])}")
             if st.pending_exits():
                 print(f"{len(st.pending_exits())} exit(s) being retried")
             return
@@ -388,14 +389,21 @@ def main(argv: list[str] | None = None) -> None:
                         print(f"{p['key']}\n  {p['side']} {p.get('question') or p['conditionId']} [{p.get('outcome') or '?'}] sent {_iso_ms(p['sentAt'])} "
                               f"order {p.get('orderId') or '(no id)'}\n  {p['needsReconcile']}")
                     if open_:
-                        print("\nCheck your trade history on polymarket.com, then: reconcile <key> --none  |  reconcile <key> --filled <shares> --usdc <usdc>")
+                        print("\nCheck your trade history on polymarket.com, then: reconcile <key> --none  |  reconcile <key> --filled <shares> --usdc <usdc> (a BUY: all it cost, taker fee included)")
                     for u in expired:
-                        print(f"{u['key']}\n  {u['side'].upper()} {u.get('question') or u['conditionId']} [{u.get('outcome') or '?'}] {from_micro(int(u['shares'])):.2f} sh booked, "
-                              f"not settled as booked after a day, order {u['orderId']}")
-                    if expired:
-                        print("\nA SELL's shares are kept from every exit, a BUY keeps its reservation. Check on polymarket.com how many really settled. "
+                        if u.get("sharesSettled"):
+                            # its shares settled already (they hold nothing up): only its taker fee could not be read
+                            n = int(u.get("netShares") or u["shares"]) if u["side"] == "buy" else int(u["shares"])
+                            print(f"{u['key']}\n  {u['side'].upper()} {u.get('question') or u['conditionId']} [{u.get('outcome') or '?'}] {from_micro(int(u['shares'])):.2f} sh settled; "
+                                  f"its taker fee could not be read for a day, order {u['orderId']}\n  pmwallets-copytrade reconcile {shell_quote(u['key'])} --release --settled {js_num(from_micro(n))} "
+                                  + ("--usdc <all it cost, fee included>" if u["side"] == "buy" else "--fee <the taker fee it paid>"))
+                        else:
+                            print(f"{u['key']}\n  {u['side'].upper()} {u.get('question') or u['conditionId']} [{u.get('outcome') or '?'}] {from_micro(int(u['shares'])):.2f} sh booked, "
+                                  f"not settled as booked after a day, order {u['orderId']}")
+                    if any(not u.get("sharesSettled") for u in expired):
+                        print("\nThe rest: a SELL's shares are kept from every exit, a BUY keeps its reservation. Check on polymarket.com how many really settled. "
                               "A SELL that delivered fewer than it booked left those shares in the wallet with no position: sell only those by hand "
-                              "(what is still on the books stays the bot's). Then: reconcile <key> --release --settled <shares> (a BUY that settled other than booked: also --usdc <total paid>)")
+                              "(what is still on the books stays the bot's). Then: reconcile <key> --release --settled <shares> (a BUY: also --usdc <all it cost, taker fee included>, and --fee <the taker fee> when fewer shares came than were booked; a SELL the bot asks it of: --fee <the taker fee it paid>)")
                     return
                 if "--release" in argv:
                     if "--settled" not in argv:
@@ -409,7 +417,13 @@ def main(argv: list[str] | None = None) -> None:
                         if not re.fullmatch(r"\d+(\.\d{1,6})?", usdc):
                             raise RuntimeError(f"--usdc takes a plain amount (up to 6 decimals), not {usdc!r}")
                         paid = to_micro(usdc)
-                    asyncio.run(_reconcile(cfg, key, None, release=to_micro(settled), paid=paid))
+                    fee = None
+                    if "--fee" in argv:
+                        v = _arg(argv, "--fee", "")
+                        if not re.fullmatch(r"\d+(\.\d{1,6})?", v):
+                            raise RuntimeError(f"--fee takes a plain amount (up to 6 decimals), not {v!r}")
+                        fee = to_micro(v)
+                    asyncio.run(_reconcile(cfg, key, None, release=to_micro(settled), paid=paid, fee=fee))
                     print("released")
                     return
                 if "--none" in argv:

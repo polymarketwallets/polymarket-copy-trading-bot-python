@@ -65,7 +65,45 @@ class BotState:
             "bookedOrderIds": raw.get("bookedOrderIds") or [],
             # fills booked before Polymarket CONFIRMED them on chain (same records as the Node bot's UnsettledFill)
             "unsettled": raw.get("unsettled") or [],
+            # from 1.1.1 a BUY's reservation holds its pUSD taker fee too: a file without this mark gets the fee added once
+            "feeReserved": True,
         }
+        # a BUY watch from before 1.1.1 does not know how much of it the position holds: at most its shares, at most the
+        # position — from here on every sale scales it
+        # (several of one position share what it holds in proportion — as average cost shares out a sale — never more in all)
+        total: dict[str, int] = {}
+        for u in self.data["unsettled"]:
+            if u.get("side") == "buy" and u.get("heldShares") is None and not u.get("marketClosed"):
+                k = pos_key(u["target"], u["tokenId"])
+                total[k] = total.get(k, 0) + int(u.get("netShares") or u["shares"])
+
+        def held_of(u: dict[str, Any]) -> dict[str, Any]:
+            if u.get("side") != "buy" or u.get("heldShares") is not None:
+                return u
+            k = pos_key(u["target"], u["tokenId"])
+            pos = self.data["positions"].get(k)
+            ours = int(u.get("netShares") or u["shares"])
+            has = int(pos["shares"]) if pos and not u.get("marketClosed") else 0
+            s_all = total.get(k, ours)
+            mine = ours * has // s_all if s_all > has and s_all > 0 else ours
+            # (and no fee of it booked yet: 1.1.0 booked none)
+            return {**u, "heldShares": str(mine), "uncoveredHeld": str(mine)}
+        self.data["unsettled"] = [held_of(u) for u in self.data["unsettled"]]
+        # written before 1.1.1: BUYs still in flight reserved their price only — the most their fee can be is added (once:
+        # the mark goes into the file with the next save, and until then the file is unchanged, so a rerun adds the same)
+        if self.file.exists() and not raw.get("feeReserved"):
+            from .polymarket import MAX_TAKER_FEE, taker_fee_bound
+
+            def fee(shares: Any, limit: Any) -> int:
+                return taker_fee_bound(int(shares), int(limit), MAX_TAKER_FEE) if shares and limit else 0
+            self.data["pendingOrders"] = [
+                {**p, "reserveUsdc": str(int(p["reserveUsdc"]) + fee(p.get("shares"), p.get("limit")))}
+                if p.get("side") == "buy" and p.get("reserveUsdc") is not None else p
+                for p in self.data["pendingOrders"]]
+            self.data["unsettled"] = [
+                {**u, "reserveUsdc": str(int(u.get("reserveUsdc") or 0) + fee(u.get("askedShares") or u.get("shares"), u.get("limit")))}
+                if u.get("side") == "buy" else u
+                for u in self.data["unsettled"]]
         # a file no release since redaction wrote: the reasons in it may quote a credential no one here knows any more
         if self.file.exists() and "writtenBy" not in raw:
             self.data["pendingOrders"] = [{**p, "needsReconcileUnredacted": True} if p.get("needsReconcile") else p
@@ -147,6 +185,7 @@ class BotState:
             return
         held = int(cur["shares"])
         left = held - shares
+        self._scale_held(target, token_id, 0 if left <= 100 else left, held)
         if left <= 100:  # < 1e-4 share: dust
             del self.data["positions"][key]
             return
@@ -161,6 +200,8 @@ class BotState:
         # fewer shares for the same money (BUY fees come in shares): the cost stays — it was paid
         left = (int(cur["shares"]) if cur else 0) + shares
         if left <= 100:
+            # (emptied: no BUY still settling holds any of it any more — a new position later is not theirs)
+            self._scale_held(p["target"], p["tokenId"], 0, 1)
             self.data["positions"].pop(key, None)
             return
         cost = max((int(cur["costUsdc"]) if cur else 0) + usdc, 0)
@@ -169,6 +210,12 @@ class BotState:
         else:
             self.data["positions"][key] = {**{k: v for k, v in p.items() if v is not None}, "shares": str(left), "costUsdc": str(cost),
                                            "buyCount": 1, "openedAt": _iso()}
+        # shares taken off (they never came): the BUYs still settling cannot hold more of it, together, than it has
+        if shares < 0:
+            held = sum(int(u["heldShares"]) for u in self.data["unsettled"]
+                       if u.get("side") == "buy" and u.get("heldShares") is not None and u.get("target") == p["target"] and u.get("tokenId") == p["tokenId"])
+            if held > left:
+                self._scale_held(p["target"], p["tokenId"], left, held)
 
     def add_cost(self, target: str, token_id: str, usdc: int) -> None:
         """Move a position's cost basis by what a settled BUY really cost against what was booked (never below 0)."""
@@ -178,7 +225,17 @@ class BotState:
             self.data["positions"][key] = {**cur, "costUsdc": str(max(int(cur["costUsdc"]) + usdc, 0))}
 
     def drop(self, target: str, token_id: str) -> None:
+        self._scale_held(target, token_id, 0, 1)
         self.data["positions"].pop(pos_key(target, token_id), None)
+
+    def _scale_held(self, target: str, token_id: str, num: int, den: int) -> None:
+        """a sale (or a drop) of the position: the BUYs still settling keep that much of what they put in, as its cost does
+        (heldShares — of a BUY's shares, how many the position still holds at average cost)"""
+        self.data["unsettled"] = [
+            {**u, "heldShares": str(int(u["heldShares"]) * num // den),
+             **({"uncoveredHeld": str(int(u["uncoveredHeld"]) * num // den)} if u.get("uncoveredHeld") is not None else {})}
+            if u.get("side") == "buy" and u.get("heldShares") is not None and u.get("target") == target and u.get("tokenId") == token_id else u
+            for u in self.data["unsettled"]]
 
     # ── orders whose result is not known yet
     def pending_orders(self) -> list[dict[str, Any]]:
@@ -199,7 +256,7 @@ class BotState:
         seen: set[str] = set()
         out: list[dict[str, str]] = []
         # a booked BUY still being settled may yet bring (more) shares: it holds its slot even when its position is empty
-        for x in self.positions() + [p for p in self.data["pendingOrders"] if p["side"] == "buy"] + [u for u in self.data["unsettled"] if u["side"] == "buy" and not u.get("marketClosed")]:
+        for x in self.positions() + [p for p in self.data["pendingOrders"] if p["side"] == "buy"] + [u for u in self.data["unsettled"] if u["side"] == "buy" and not u.get("marketClosed") and not u.get("sharesSettled")]:
             k = pos_key(x["target"], x["tokenId"])
             if k not in seen:
                 seen.add(k)
@@ -232,7 +289,7 @@ class BotState:
         size, or what was seen, less what is booked): they may already be in the wallet, and are not ours."""
         n = 0
         for u in self.data["unsettled"]:
-            if u["side"] != "buy" or u["tokenId"] != token_id or u["target"] == target or u.get("marketClosed"):
+            if u["side"] != "buy" or u["tokenId"] != token_id or u["target"] == target or u.get("marketClosed") or u.get("sharesSettled"):
                 continue
             # against what the books carry: the net shares
             n += max(max(int(u.get("askedShares") or 0), int(u.get("toldShares") or 0)) - int(u.get("netShares") or u["shares"]), 0)
@@ -243,7 +300,7 @@ class BotState:
 
     def unsettled_buys_by_others(self, target: str, token_id: str) -> bool:
         """another target has a booked BUY of this token still being settled: its shares may not be in the wallet yet"""
-        return any(u["side"] == "buy" and u["tokenId"] == token_id and u["target"] != target and not u.get("marketClosed")
+        return any(u["side"] == "buy" and u["tokenId"] == token_id and u["target"] != target and not u.get("marketClosed") and not u.get("sharesSettled")
                    for u in self.data["unsettled"]) \
             or any(p["side"] == "buy" and p["tokenId"] == token_id and p["target"] != target for p in self.data["pendingOrders"])
 
@@ -252,13 +309,17 @@ class BotState:
         may still be in the wallet until settlement — and they are not this target's to sell."""
         n = 0
         for u in self.data["unsettled"]:
-            if u["side"] != "sell" or u["tokenId"] != token_id or u["target"] == target:
+            if u["side"] != "sell" or u["tokenId"] != token_id or u["target"] == target or u.get("sharesSettled"):
                 continue
             n += max(int(u["shares"]) - int(u.get("confirmedShares") or 0), 0)
         return n
 
-    def add_unsettled(self, u: dict[str, Any]) -> None:
-        self.data["unsettled"] = [x for x in self.data["unsettled"] if x["key"] != u["key"]] + [u]
+    def add_unsettled(self, u: dict[str, Any]) -> str:
+        """a key a watch still open holds is never taken over (a retry after a crash can reuse an order's key): its own key"""
+        taken = any(x["key"] == u["key"] and x.get("orderId") != u.get("orderId") for x in self.data["unsettled"])
+        w = {**u, "key": f"{u['key']}#{u.get('orderId')}"} if taken else u
+        self.data["unsettled"] = [x for x in self.data["unsettled"] if x["key"] != w["key"]] + [w]
+        return w["key"]
 
     def update_unsettled(self, key: str, **patch: Any) -> None:
         self.data["unsettled"] = [{**x, **patch} if x["key"] == key else x for x in self.data["unsettled"]]

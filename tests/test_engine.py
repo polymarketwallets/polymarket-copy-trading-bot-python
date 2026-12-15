@@ -14,7 +14,7 @@ from dataclasses import replace
 from pmwallets_copytrade.polymarket import Book, Level, Market, OrderOutcome, Settled, Token, TradeFill
 from pmwallets_copytrade.signals import poll_signals, read_signals
 from pmwallets_copytrade.state import BotState, InstanceLock
-from pmwallets_copytrade.units import to_micro
+from pmwallets_copytrade.units import fmt_usd, to_micro
 
 NOW = datetime(2026, 9, 24, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
 T1 = "0x" + "1" * 40
@@ -49,6 +49,9 @@ def filled(order_id):
 
 class FakeExchange:
     can_trade = True
+
+    async def fee_rate(self, condition_id):
+        return None  # fee-free unless a test says otherwise
 
     def __init__(self):
         self.market_ = Market("CID", "Will it?", False, True, True, "2026-12-31T00:00:00Z", [Token("1001", "Yes")])
@@ -221,6 +224,76 @@ async def test_dca_and_position_caps(tmp_path):
         await h.engine.on_fill(fill(), WS)
     await h.engine.on_fill(fill(tokenId="1003"), WS)
     assert [d["decision"] for d in h.decisions()] == ["dry_run_buy", "dry_run_buy", "skipped_max_buys_per_outcome", "skipped_target_position_cap"]
+
+
+async def test_dry_run_counts_the_taker_fee_as_live_does(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+
+    async def rate(cid):
+        return FeeRate(0.05, 1)
+    g = H(tmp_path / "a", {"copy": {"orderSizeUsdc": 9.69}})
+    g.ex.fee_rate = rate
+    await g.engine.on_fill(fill(), WS)  # $9.69 in all, its fee included
+    assert g.last()["decision"] == "dry_run_buy"
+    assert int(g.state.position(T1, "1001")["costUsdc"]) <= 9_690_000
+    h = H(tmp_path / "b", {})
+    h.ex.fee_rate = rate
+    await h.engine.on_fill(fill(), WS)
+    assert (h.last()["decision"], h.last().get("fee")) == ("dry_run_buy", "$0.24")
+    assert int(h.state.position(T1, "1001")["costUsdc"]) > 9_690_000
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert h.last()["decision"] == "dry_run_sell" and "fee" in h.last()
+
+
+async def test_dry_run_with_unreadable_fee_counts_the_most_it_can_be(tmp_path):
+    h = H(tmp_path, {"copy": {"maxBuysPerOutcome": 5}})
+
+    async def boom(cid):
+        raise RuntimeError("HTTP 502")
+    h.ex.fee_rate = boom
+    await h.engine.on_fill(fill(), WS)
+    assert (h.last()["decision"], h.last().get("feeEstimated")) == ("dry_run_buy", True)
+    assert h.state.spent_today(datetime.fromtimestamp(NOW / 1000, timezone.utc)) <= to_micro(10)  # the order size, its fee included
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert (h.last()["decision"], h.last().get("feeEstimated")) == ("dry_run_sell", True)
+
+
+async def test_no_new_buy_while_an_exit_is_still_open_with_no_position(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.state.add_pending_exit({"eventId": "x", "target": T1, "tokenId": "1001", "attempts": 0, "nextAt": NOW + 60_000})
+    await h.engine.on_fill(fill(), WS)
+    assert h.last()["decision"] == "skipped_order_unconfirmed"
+    assert h.ex.buys == []
+
+
+async def test_a_live_fill_whose_fee_could_not_be_read_is_logged_fee_unknown(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, toldShares=shares, feeUnknown=True)
+    await h.engine.on_fill(fill(), WS)
+    d = next(x for x in h.decisions() if x["decision"] == "bought")
+    assert d.get("feeUnknown") is True and "fee" not in d
+
+
+async def test_legacy_gateway_late_buy_keeps_its_pusd_fee(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = killed("o9")
+    await h.engine.on_fill(fill(), WS)
+
+    async def legacy(*a, **k):
+        return TradeFill(shares=B, usdc=COST, feeUsdc=90_000, orderIds=["o9"])  # no `confirmed`: a gateway from before 1.1.0
+    h.ex.fills_of = legacy
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST + 90_000)
+
+
+async def test_sell_settled_at_first_lookup_with_unreadable_fee_holds_nothing_up(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 4_000_000, 1_960_000, 0, 4_000_000, unconfirmed=True, feeUnknown=True,
+                                                          sharesSettled=True, confirmed=(4_000_000, 4_000_000, 1_960_000, 0))
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert h.state.unsettled()[0].get("sharesSettled") is True
 
 
 async def test_daily_cap(tmp_path):
@@ -646,7 +719,7 @@ async def test_reconcile_refuses_amounts_the_order_could_not_have_produced(tmp_p
         await h.engine.reconcile(key, (19_000_000, -100_000_000))
     with pytest.raises(ValueError, match="was for 19 shares; 20 cannot"):
         await h.engine.reconcile(key, (20_000_000, 9_000_000))
-    with pytest.raises(ValueError, match=r"\$12\.00 for 19 shares is above the BUY limit \(\$9\.69 max\)"):
+    with pytest.raises(ValueError, match=r"\$12\.00 for 19 shares is above the BUY limit \(\$9\.69 max, fee included\)"):
         await h.engine.reconcile(key, (19_000_000, 12_000_000))
     with pytest.raises(ValueError, match="above 0"):
         await h.engine.reconcile(key, (0, 0))
@@ -1008,7 +1081,7 @@ async def test_settlement_mismatch_never_moves_the_books(tmp_path, side):
     h.clock["t"] += 3600_000
     await h.engine.tick()
     assert len(h.ex.fills_calls) == calls
-    await h.engine.release_settlement(u[0]["key"], 0, 0)
+    await h.engine.release_settlement(u[0]["key"], 0, 0, 0)
     assert h.state.unsettled() == []
     assert h.last()["decision"] == "settlement_released" and h.last()["settled"] == 0
 
@@ -1287,7 +1360,7 @@ async def test_settlement_partial_buy_keeps_the_rest_of_its_reservation(tmp_path
     u = h.state.unsettled()
     assert len(u) == 1 and u[0]["expired"] is True  # a day on: still held, for the operator
     assert h.state.reserved_usdc() == COST - 2_040_000
-    await h.engine.release_settlement(u[0]["key"], 4_000_000)
+    await h.engine.release_settlement(u[0]["key"], 4_000_000, 2_040_000)
     assert h.state.unsettled() == []
     assert h.state.reserved_usdc() == 0
 
@@ -1517,7 +1590,7 @@ async def test_settlement_only_an_expired_sell_is_released_and_extra_sold_comes_
     with pytest.raises(RuntimeError, match="seen CONFIRMED"):  # 4 were
         await h.engine.release_settlement(key, 1_000_000)
     assert len(h.state.unsettled()) == 1
-    await h.engine.release_settlement(key, 10_000_000)  # it really sold 10
+    await h.engine.release_settlement(key, 10_000_000, None, 0)  # it really sold 10 (no fee)
     assert h.state.position(T1, "1001")["shares"] == "9000000"
     assert h.state.unsettled() == []
 
@@ -1768,6 +1841,1010 @@ async def test_settlement_other_targets_sale_being_checked_keeps_exit_alive(tmp_
         await h.engine.tick()
     assert "exit_blocked_reconcile" not in h.kinds()
     assert any(e["target"] == T2 for e in h.state.pending_exits())
+
+
+async def test_buy_taker_fee_is_part_of_cost_and_spend(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 123_000, shares)
+    day = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    before = h.state.spent_today(day)
+    await h.engine.on_fill(fill(), WS)
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == (str(B), str(COST + 123_000))
+    assert h.state.spent_today(day) - before == COST + 123_000
+
+
+async def test_a_gateway_that_cannot_read_fees_is_taken_as_unknown_not_free(tmp_path):
+    h = H(tmp_path, {})
+    h.ex.__class__ = type("NoFee", (), {k: v for k, v in vars(FakeExchange).items() if k != "fee_rate"})
+    await h.engine.on_fill(fill(), WS)
+    assert (h.last()["decision"], h.last().get("feeEstimated")) == ("dry_run_buy", True)
+
+
+async def test_buy_is_sized_so_price_and_fee_stay_within_the_order_size(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, {**LIVE, "copy": {"orderSizeUsdc": 9.7}})  # 19 at 0.51 = $9.69 would leave no room for a fee
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    await h.engine.on_fill(fill(), WS)
+    limit, shares = h.ex.buys[0]
+    bound = (shares * 50_000 * 500_000 * 500_000 + 10 ** 18 - 1) // 10 ** 18
+    assert shares * limit // 1_000_000 + bound <= to_micro("9.7")
+    assert shares < B
+    g = H(tmp_path / "g", {**LIVE, "copy": {"orderSizeUsdc": 9.7}})
+
+    async def free(cid):
+        return None
+    g.ex.fee_rate = free
+    await g.engine.on_fill(fill(), WS)
+    assert g.ex.buys[0][1] == B
+
+
+async def test_settlement_confirmed_fee_is_added_once(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1")  # booked from the response: no fee
+    await h.engine.on_fill(fill(), WS)
+    day = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    before = h.state.spent_today(day)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeUsdc=50_000, orderIds=["o1"], confirmed=Settled(B, COST, 0, 50_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST + 50_000)
+    assert h.state.spent_today(day) - before == 50_000
+
+
+async def test_buy_books_only_the_confirmed_fee(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 200_000, shares, unconfirmed=True,
+                                                         confirmed=(4_000_000, 4_000_000, 2_040_000, 50_000))
+    day = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    before = h.state.spent_today(day)
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST + 50_000)  # 50k CONFIRMED, not 200k
+    assert h.state.spent_today(day) - before == COST + 50_000
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeUsdc=200_000, orderIds=["o1"], confirmed=Settled(B, COST, 0, 200_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST + 200_000)
+    assert h.state.spent_today(day) - before == COST + 200_000
+
+
+async def test_late_buy_with_unreadable_fee_is_booked_and_the_watch_adds_the_fee(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+
+    async def rate(cid):
+        return FeeRate(0.01, 1)  # (read when the order was sent)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = killed("o9")
+    await h.engine.on_fill(fill(), WS)
+    day = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    before = h.state.spent_today(day)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o9"], confirmed=Settled(B, COST, 0), feeUnknown=True)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST)  # the shares are ours: an exit can sell them
+    assert h.state.pending_orders() == []
+    assert int(h.state.unsettled()[0].get("reserveUsdc") or 0) > 0  # the fee bound, still reserved
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    assert len(h.state.unsettled()) == 1  # not settled while the fee is unknown
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeUsdc=90_000, orderIds=["o9"], confirmed=Settled(B, COST, 0, 90_000))
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST + 90_000)
+    assert h.state.spent_today(day) - before == COST + 90_000
+    assert h.state.unsettled() == []
+    assert h.state.reserved_usdc() == 0
+
+
+async def test_shares_confirmed_after_sell_off_carry_their_fee(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B, shares_override=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    await h.engine.on_fill(fill(side="SELL"), WS)  # the 4 are sold
+    assert h.state.position(T1, "1001") is None
+    h.ex.balance = 0  # (the exit, still open, cannot sell the rest yet)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeUsdc=240_000, orderIds=["o1"], confirmed=Settled(B, COST, 0, 240_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    p = h.state.position(T1, "1001")
+    # the 15 held carry their share of the fee; that of the 4 sold before is their pnl correction
+    assert (p["shares"], p["costUsdc"]) == ("15000000", str(COST - 2_040_000 + 240_000 * 15 // 19))
+    assert next(d for d in h.decisions() if d["decision"] == "late_fee")["fee"] == "$0.05"
+
+
+async def test_fee_confirmed_after_part_was_sold_is_split(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B)
+    await h.engine.on_fill(fill(), WS)
+    h.state.reduce(T1, "1001", 9_500_000)  # half of the 19 sold (at its cost then)
+    cost_held = int(h.state.position(T1, "1001")["costUsdc"])
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeUsdc=190_000, orderIds=["o1"], confirmed=Settled(B, COST, 0, 190_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert int(h.state.position(T1, "1001")["costUsdc"]) - cost_held == 95_000
+    d = next(d for d in h.decisions() if d["decision"] == "late_fee")
+    assert (d["fee"], d["pnl"]) == ("$0.10", "$-0.10")
+
+
+def test_state_before_1_1_1_gets_the_fee_bound_once(tmp_path):
+    from pmwallets_copytrade.state import BotState
+    (tmp_path / "state.live.json").write_text(json.dumps({
+        "version": 1, "writtenBy": "1.1.0", "positions": {}, "processed": [], "handledTx": [], "spend": {"day": "", "usdc": "0"},
+        "pendingOrders": [{"key": "buy|e1", "side": "buy", "orderId": "o1", "target": T1, "tokenId": "1001", "conditionId": "C",
+                           "shares": "100000000", "limit": "500000", "reserveUsdc": "50000000", "sentAt": 0, "attempts": 0, "nextAt": 0}],
+        "pendingExits": [], "bookedOrderIds": [],
+        "unsettled": [{"key": "buy|e2", "side": "buy", "orderId": "o2", "target": T1, "tokenId": "1001", "askedShares": "100000000",
+                       "limit": "500000", "shares": "100000000", "netShares": "100000000", "usdc": "50000000", "reserveUsdc": "0",
+                       "bookedAt": 0, "attempts": 0, "nextAt": 0, "sinceMs": 0}]}))
+    want = 50_000_000 + 2 * 5_000_000  # 100 sh: a fee of at most $0.05 a share each
+    s1 = BotState(str(tmp_path), "live")
+    assert s1.reserved_usdc() == want
+    assert BotState(str(tmp_path), "live").reserved_usdc() == want  # not saved yet: the same, not twice
+    s1.save()
+    assert BotState(str(tmp_path), "live").reserved_usdc() == want  # saved: marked, not added again
+
+
+async def test_fee_confirmed_after_sell_off_is_a_pnl_correction(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B)
+    await h.engine.on_fill(fill(), WS)
+    await h.engine.on_fill(fill(side="SELL"), WS)  # all of it sold
+    assert h.state.position(T1, "1001") is None
+    day = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    before = h.state.spent_today(day)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeUsdc=240_000, orderIds=["o1"], confirmed=Settled(B, COST, 0, 240_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert h.state.position(T1, "1001") is None
+    assert h.state.spent_today(day) - before == 240_000
+    d = next(d for d in h.decisions() if d["decision"] == "late_fee")
+    assert (d["fee"], d["pnl"]) == ("$0.24", "$-0.24")
+
+
+async def test_legacy_gateway_confirmed_triple_still_books(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True,
+                                                         confirmed=(4_000_000, 4_000_000, 2_040_000))
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST)
+    assert len(h.state.unsettled()) == 1
+
+
+async def test_buy_released_for_more_after_sell_off_is_a_pnl_correction(tmp_path):
+    h = H(tmp_path, LIVE)
+
+    async def _rate(cid):
+        from pmwallets_copytrade.polymarket import FeeRate
+        return FeeRate(0.05, 1.0)  # (sent where a fee is charged)
+    h.ex.fee_rate = _rate
+    h.ex.buy_result = unconfirmed("o1", told=B)
+    await h.engine.on_fill(fill(), WS)
+    await h.engine.on_fill(fill(side="SELL"), WS)  # all of it sold
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"], confirmed=Settled(B, COST, 0), feeUnknown=True)  # the fee never readable
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    day = datetime.fromtimestamp(h.clock["t"] / 1000, timezone.utc)
+    before = h.state.spent_today(day)
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], B, COST + 240_000)  # its fee: $0.24 (0.05 · 0.51 · 0.49 · 19)
+    assert h.state.spent_today(day) - before == 240_000
+    d = next(d for d in h.decisions() if d["decision"] == "late_fee")
+    assert (d["fee"], d["pnl"]) == ("$0.24", "$-0.24")
+    assert h.state.position(T1, "1001") is None
+
+
+async def test_sell_fee_confirmed_beyond_logged_pnl_is_corrected(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, feeUnknown=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    u = h.state.unsettled()
+    assert (u[0]["side"], u[0].get("pnlFeeUsdc")) == ("sell", "0")
+    h.ex.late_fill = TradeFill(shares=B, usdc=9_310_000, orderIds=["s1"], confirmed=Settled(B, 9_310_000, 0), feeUnknown=True)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert len(h.state.unsettled()) == 1  # its fee still unknown: not settled
+    h.ex.late_fill = TradeFill(shares=B, usdc=9_310_000, feeUsdc=120_000, orderIds=["s1"], confirmed=Settled(B, 9_310_000, 0, 120_000))
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    d = next(d for d in h.decisions() if d["decision"] == "pnl_correction")
+    assert (d["side"], d["pnl"]) == ("sell", "$-0.12")
+    assert h.state.unsettled() == []
+
+
+async def test_expired_sell_released_with_its_fee_writes_the_pnl_it_missed(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, feeUnknown=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=int(h.state.unsettled()[0]["usdc"]), orderIds=["s1"],
+                               confirmed=Settled(B, int(h.state.unsettled()[0]["usdc"]), 0), feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match="--fee"):
+        await h.engine.release_settlement(key, B)
+    with pytest.raises(RuntimeError, match="cannot be right"):
+        await h.engine.release_settlement(key, B, None, 5_000_000)
+    await h.engine.release_settlement(key, B, None, 120_000)
+    assert next(d for d in h.decisions() if d["decision"] == "pnl_correction")["pnl"] == "$-0.12"
+    assert h.state.unsettled() == []
+
+
+async def test_late_fee_after_dca_and_partial_sale_splits_at_average_cost(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19 settled
+    h.ex.buy_result = unconfirmed("o2", told=B)
+    await h.engine.on_fill(fill(txHash="0xb2", logIndex=2), WS)  # 19 more, fee not yet known
+    assert h.state.position(T1, "1001")["shares"] == str(2 * B)
+    h.state.reduce(T1, "1001", B)  # half the position sold
+    assert h.state.unsettled()[0]["heldShares"] == str(B // 2)
+    cost_held = int(h.state.position(T1, "1001")["costUsdc"])
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeUsdc=190_000, orderIds=["o2"], confirmed=Settled(B, COST, 0, 190_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    assert int(h.state.position(T1, "1001")["costUsdc"]) - cost_held == 95_000
+    assert next(d for d in h.decisions() if d["decision"] == "late_fee")["fee"] == "$0.10"
+
+
+async def test_partial_sell_with_unreadable_fee_does_not_hold_up_the_exit(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 4_000_000, 1_960_000, 0, 4_000_000, unconfirmed=True, feeUnknown=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=1_960_000, orderIds=["s1"], confirmed=Settled(4_000_000, 1_960_000, 0), feeUnknown=True)
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s2", "filled", shares, shares * limit // 1_000_000, 0, shares)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    u = h.state.unsettled()
+    assert len(u) == 1 and u[0]["side"] == "sell" and u[0].get("sharesSettled") is True
+    assert [x[1] for x in h.ex.sells] == [19_000_000, 15_000_000]  # the rest is sold
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=1_960_000, feeUsdc=50_000, orderIds=["s1"], confirmed=Settled(4_000_000, 1_960_000, 0, 50_000))
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    fees = [d for d in h.decisions() if d["decision"] == "pnl_correction"]
+    assert [(d["side"], d["pnl"]) for d in fees] == [("sell", "$-0.05")]
+    assert h.state.unsettled() == []
+
+
+async def test_sold_out_sell_with_unknown_fee_closes_its_exit_at_once(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, feeUnknown=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    assert len(h.state.pending_exits()) == 1  # waiting for the sale to settle
+    h.ex.late_fill = TradeFill(shares=B, usdc=9_310_000, orderIds=["s1"], confirmed=Settled(B, 9_310_000, 0), feeUnknown=True)
+    h.clock["t"] += 31_000
+    await h.engine.tick()
+    assert h.state.unsettled()[0].get("sharesSettled") is True
+    assert h.state.pending_exits() == []  # closed now, not at its next retry
+    h.ex.buy_result = filled("o2")
+    await h.engine.on_fill(fill(txHash="0xb2", logIndex=2), WS)  # a new BUY of the same outcome
+    assert h.state.position(T1, "1001")["shares"] == str(B)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], B, None, 0)
+    assert h.state.position(T1, "1001")["shares"] == str(B)  # the new position is untouched
+
+
+async def test_release_of_fee_only_sell_cannot_move_shares(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 4_000_000, 1_960_000, 0, 4_000_000, unconfirmed=True, feeUnknown=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=1_960_000, orderIds=["s1"], confirmed=Settled(4_000_000, 1_960_000, 0), feeUnknown=True)
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s2", "filled", shares, shares * limit // 1_000_000, 0, shares)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match="settled already"):
+        await h.engine.release_settlement(key, B, None, 0)  # the order's 19
+    await h.engine.release_settlement(key, 4_000_000, None, 0)
+    assert h.state.unsettled() == []
+
+
+async def test_earlier_confirmed_shares_with_unreadable_fee_are_not_taken_as_paid(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 10_000_000, 5_000_000, 0, 10_000_000, unconfirmed=True, toldShares=20_000_000,
+                                                         feeUnknown=True, confirmed=(10_000_000, 10_000_000, 5_000_000, 0))
+    await h.engine.on_fill(fill(), WS)  # 10 CONFIRMED, fee unreadable
+    h.state.reduce(T1, "1001", 10_000_000)  # all sold
+    h.ex.balance = 0
+    h.ex.late_fill = TradeFill(shares=20_000_000, usdc=10_000_000, feeUsdc=260_000, orderIds=["o1"], confirmed=Settled(20_000_000, 10_000_000, 0, 260_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("10000000", str(5_000_000 + 130_000))
+    assert next(d for d in h.decisions() if d["decision"] == "late_fee")["fee"] == "$0.13"
+
+
+async def test_shares_added_while_fee_unreadable_take_the_fee_a_round_later(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 10_000_000, 1_000_000, 45_000, 10_000_000, unconfirmed=True,
+                                                         toldShares=20_000_000, confirmed=(10_000_000, 10_000_000, 1_000_000, 45_000))
+    await h.engine.on_fill(fill(), WS)  # 10 at 0.10, fee 0.045 booked
+    h.state.reduce(T1, "1001", 10_000_000)  # all sold
+    h.ex.balance = 0
+    h.ex.late_fill = TradeFill(orderIds=[], confirmed=Settled(0, 0, 0, 0))
+    h.clock["t"] += 1_000
+    await h.engine.tick()  # an empty lookup proves nothing
+    h.ex.late_fill = TradeFill(shares=20_000_000, usdc=6_000_000, orderIds=["o1"], confirmed=Settled(20_000_000, 6_000_000, 0), feeUnknown=True)
+    h.clock["t"] += 60_000
+    await h.engine.tick()  # 10 more at 0.50 booked, fee unreadable
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("10000000", "5000000")
+    h.ex.late_fill = TradeFill(shares=20_000_000, usdc=6_000_000, feeUsdc=170_000, orderIds=["o1"], confirmed=Settled(20_000_000, 6_000_000, 0, 170_000))
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("10000000", "5125000")
+    assert not any(d["decision"] == "late_fee" for d in h.decisions())
+
+
+async def test_fee_only_buy_released_by_hand_splits_as_the_bot_would(tmp_path):
+    h = H(tmp_path, LIVE)
+
+    async def _rate(cid):
+        from pmwallets_copytrade.polymarket import FeeRate
+        return FeeRate(0.05, 1.0)  # (sent where a fee is charged)
+    h.ex.fee_rate = _rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 10_000_000, 1_000_000, 45_000, 10_000_000, unconfirmed=True,
+                                                         toldShares=20_000_000, confirmed=(10_000_000, 10_000_000, 1_000_000, 45_000))
+    await h.engine.on_fill(fill(), WS)  # 10 at 0.10, fee 0.045 booked
+    h.state.reduce(T1, "1001", 10_000_000)  # all sold
+    h.ex.balance = 0
+    h.ex.late_fill = TradeFill(shares=20_000_000, usdc=6_000_000, orderIds=["o1"], confirmed=Settled(20_000_000, 6_000_000, 0), feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()  # 10 more at 0.50, fee never readable
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], 20_000_000, 6_170_000)
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("10000000", "5125000")
+    assert not any(d["decision"] == "late_fee" for d in h.decisions())
+
+
+async def test_sell_fee_correction_covers_only_the_shares_its_pnl_was_on(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, feeUnknown=True,
+                                                          observed=(9_500_000, 4_655_000))
+    await h.engine.on_fill(fill(side="SELL"), WS)  # pnl logged on 9.5 of the 19
+    h.ex.late_fill = TradeFill(shares=B, usdc=9_310_000, feeUsdc=200_000, orderIds=["s1"], confirmed=Settled(B, 9_310_000, 0, 200_000))
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert next(d for d in h.decisions() if d["decision"] == "pnl_correction")["pnl"] == "$-0.10"
+
+
+async def test_sell_whose_fee_was_read_when_logged_gets_no_correction(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", shares, shares * limit // 1_000_000, 45_000, shares, unconfirmed=True,
+                                                          observed=(9_500_000, 4_655_000))
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=9_310_000, feeUsdc=170_000, orderIds=["s1"], confirmed=Settled(B, 9_310_000, 0, 170_000))
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert not any(d["decision"] in ("pnl_correction", "late_fee") for d in h.decisions())
+    assert h.state.unsettled() == []
+
+
+async def test_sell_booked_from_the_response_alone_gets_its_fee_corrected(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, feeUnknown=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    u = h.state.unsettled()[0]
+    assert (u.get("pnlFeeUsdc"), u.get("pnlShares")) == ("0", str(B))
+    h.ex.late_fill = TradeFill(shares=B, usdc=9_310_000, feeUsdc=120_000, orderIds=["s1"], confirmed=Settled(B, 9_310_000, 0, 120_000))
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert [d["pnl"] for d in h.decisions() if d["decision"] == "pnl_correction"] == ["$-0.12"]
+
+
+def test_a_watch_is_never_overwritten_by_another_order_reusing_its_key(tmp_path):
+    from pmwallets_copytrade.state import BotState
+    st = BotState(str(tmp_path), "live")
+    base = {"side": "sell", "target": T1, "tokenId": "1001", "conditionId": "C", "sinceMs": 0, "shares": "1", "netShares": "1", "usdc": "1",
+            "bookedAt": 0, "attempts": 0, "nextAt": 0}
+    assert st.add_unsettled({**base, "key": "sell|e|0", "orderId": "s1"}) == "sell|e|0"
+    assert st.add_unsettled({**base, "key": "sell|e|0", "orderId": "s2"}) == "sell|e|0#s2"
+    assert [u["orderId"] for u in st.unsettled()] == ["s1", "s2"]
+
+
+async def test_fee_only_release_within_slack_does_not_move_the_books(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", 4_000_000, 1_960_000, 0, 4_000_000, unconfirmed=True, feeUnknown=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=1_960_000, orderIds=["s1"], confirmed=Settled(4_000_000, 1_960_000, 0), feeUnknown=True)
+    h.ex.balance = 0  # (the rest is not sold here)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    before = h.state.position(T1, "1001")["shares"]
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], 4_005_000, None, 0)
+    assert h.state.position(T1, "1001")["shares"] == before
+
+
+async def test_new_fee_at_another_price_is_all_the_new_shares_when_the_first_were_confirmed(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 10_000_000, 1_000_000, 45_000, 10_000_000, unconfirmed=True,
+                                                         toldShares=20_000_000, confirmed=(10_000_000, 10_000_000, 1_000_000, 45_000))
+    await h.engine.on_fill(fill(), WS)  # 10 at 0.10, fee 0.045 booked
+    h.state.reduce(T1, "1001", 10_000_000)  # all sold
+    h.ex.balance = 0
+    h.ex.late_fill = TradeFill(shares=20_000_000, usdc=6_000_000, feeUsdc=170_000, orderIds=["o1"], confirmed=Settled(20_000_000, 6_000_000, 0, 170_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()  # 10 more at 0.50, fee 0.125
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("10000000", str(5_000_000 + 125_000))
+    assert not any(d["decision"] == "late_fee" for d in h.decisions())
+
+
+async def test_buy_waiting_only_for_its_fee_keeps_only_the_most_that_fee_can_be(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 4_000_000, 4_000_000 * limit // 1_000_000, 0, 4_000_000, unconfirmed=True,
+                                                         toldShares=4_000_000, feeUnknown=True, sharesSettled=True, confirmed=(4_000_000, 4_000_000, 2_040_000, 0))
+    await h.engine.on_fill(fill(), WS)  # 4 of the 19 filled, all CONFIRMED, fee unreadable
+    assert h.state.reserved_usdc() <= 4 * 50_000  # 4 shares × $0.05 at most, not the 15 unfilled
+
+
+async def test_fee_only_buy_release_is_capped_at_its_settled_price_and_most_fee(tmp_path):
+    h = H(tmp_path, LIVE)
+
+    async def _rate(cid):
+        from pmwallets_copytrade.polymarket import FeeRate
+        return FeeRate(0.05, 1.0)  # (sent where a fee is charged)
+    h.ex.fee_rate = _rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 4_000_000, 4_000_000 * limit // 1_000_000, 0, 4_000_000, unconfirmed=True,
+                                                         toldShares=4_000_000, feeUnknown=True, sharesSettled=True, confirmed=(4_000_000, 4_000_000, 2_040_000, 0))
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=2_040_000, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0), feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match=r"settled for \$2\.04"):
+        await h.engine.release_settlement(key, 4_000_000, to_micro(10))
+    await h.engine.release_settlement(key, 4_000_000, 2_090_000)
+    assert h.state.unsettled() == []
+
+
+async def test_late_fill_all_confirmed_fee_unreadable_is_fee_only_at_once(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o9", "none", reason="killed", recheck=True, toldShares=4_000_000)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=2_040_000, orderIds=["o9"], confirmed=Settled(4_000_000, 2_040_000, 0), feeUnknown=True)
+    h.clock["t"] += 60_000
+    await h.engine.tick()
+    assert h.state.unsettled()[0].get("sharesSettled") is True
+    assert h.state.reserved_usdc() <= 4 * 50_000
+
+
+def test_buy_watches_from_before_share_what_the_position_holds(tmp_path):
+    from pmwallets_copytrade.state import BotState
+
+    def w(key):
+        return {"key": key, "side": "buy", "orderId": key, "target": T1, "tokenId": "1001", "shares": "10000000", "netShares": "10000000", "usdc": "5000000",
+                "bookedAt": 0, "attempts": 0, "nextAt": 0, "sinceMs": 0}
+    (tmp_path / "state.live.json").write_text(json.dumps({
+        "version": 1, "writtenBy": "1.1.0", "feeReserved": True, "processed": [], "handledTx": [], "spend": {"day": "", "usdc": "0"},
+        "positions": {f"{T1}|1001": {"target": T1, "tokenId": "1001", "conditionId": "C", "shares": "10000000", "costUsdc": "5000000", "buyCount": 2, "openedAt": ""}},
+        "pendingOrders": [], "pendingExits": [], "bookedOrderIds": [], "unsettled": [w("a"), w("b")]}))
+    st = BotState(str(tmp_path), "live")
+    assert sum(int(u["heldShares"]) for u in st.unsettled()) <= 10_000_000
+
+
+async def test_buy_waiting_only_for_its_fee_holds_no_slot(tmp_path):
+    h = H(tmp_path, {**LIVE, "copy": {"maxOpenPositions": 1}})
+    h.ex.buy_result = unconfirmed("o1", told=B)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"], confirmed=Settled(B, COST, 0), feeUnknown=True)
+    h.clock["t"] += 31_000
+    await h.engine.tick()
+    assert h.state.unsettled()[0].get("sharesSettled") is True
+    h.state.reduce(T1, "1001", B)  # sold
+    assert h.state.open_outcomes() == []
+
+
+async def test_sell_fee_seen_confirmed_is_a_release_floor(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19, settled
+    h.ex.sell_result = lambda shares, limit: OrderOutcome("s1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, feeUnknown=True)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=9_310_000, feeUsdc=120_000, orderIds=["s1"], confirmed=Settled(4_000_000, 1_960_000, 0, 120_000))
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match="seen CONFIRMED"):
+        await h.engine.release_settlement(key, B, None, 0)
+    await h.engine.release_settlement(key, B, None, 120_000)
+    assert h.state.unsettled() == []
+
+
+async def test_fee_of_shares_confirmed_after_the_first_were_sold_is_all_cost(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 10_000_000, 5_100_000, 100_000, 10_000_000, unconfirmed=True,
+                                                         toldShares=20_000_000, confirmed=(10_000_000, 10_000_000, 5_100_000, 100_000))
+    await h.engine.on_fill(fill(), WS)  # 10 booked, their $0.10 fee too
+    h.state.reduce(T1, "1001", 10_000_000)  # all 10 sold
+    assert h.state.position(T1, "1001") is None
+    h.ex.balance = 0
+    h.ex.late_fill = TradeFill(shares=20_000_000, usdc=10_200_000, feeUsdc=200_000, orderIds=["o1"], confirmed=Settled(20_000_000, 10_200_000, 0, 200_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    p = h.state.position(T1, "1001")
+    assert (p["shares"], p["costUsdc"]) == ("10000000", str(5_100_000 + 100_000))
+    assert not any(d["decision"] == "late_fee" for d in h.decisions())
+
+
+def test_buy_watch_from_before_gets_its_held_shares(tmp_path):
+    from pmwallets_copytrade.state import BotState
+    (tmp_path / "state.live.json").write_text(json.dumps({
+        "version": 1, "writtenBy": "1.1.0", "feeReserved": True, "processed": [], "handledTx": [], "spend": {"day": "", "usdc": "0"},
+        "positions": {f"{T1}|1001": {"target": T1, "tokenId": "1001", "conditionId": "C", "shares": "5000000", "costUsdc": "2500000", "buyCount": 1, "openedAt": ""}},
+        "pendingOrders": [], "pendingExits": [], "bookedOrderIds": [],
+        "unsettled": [{"key": "buy|e2", "side": "buy", "orderId": "o2", "target": T1, "tokenId": "1001", "shares": "10000000", "netShares": "10000000",
+                       "usdc": "5000000", "bookedAt": 0, "attempts": 0, "nextAt": 0, "sinceMs": 0}]}))
+    st = BotState(str(tmp_path), "live")
+    assert st.unsettled()[0]["heldShares"] == "5000000"
+    st.reduce(T1, "1001", 5_000_000)
+    assert st.unsettled()[0]["heldShares"] == "0"
+
+
+async def test_expired_partly_filled_buy_is_released_at_most_at_its_settled_shares(tmp_path):
+    h = H(tmp_path, LIVE)  # fee-free market
+    h.ex.buy_result = unconfirmed("o1", shares_override=4_000_000)  # 4 of 19 booked
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=2_040_000, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0), failedShares=15_000_000, failedUsdc=7_650_000)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match=r"could cost at most \$2\.05"):
+        await h.engine.release_settlement(key, 4_000_000, 9_690_000)
+    await h.engine.release_settlement(key, 4_000_000, 2_040_000)
+
+
+async def test_buy_released_with_fewer_shares_all_sold_still_books_its_fee(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = unconfirmed("o1", told=B)
+    await h.engine.on_fill(fill(), WS)
+    await h.engine.on_fill(fill(side="SELL"), WS)  # the position sold off
+    h.ex.late_fill = TradeFill(shares=15_000_000, usdc=7_650_000, orderIds=["o1"], confirmed=Settled(15_000_000, 7_650_000, 0),
+                               failedShares=4_000_000, failedUsdc=2_040_000, feeUnknown=True)  # 15 arrived, 4 FAILED, fee unread
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], 15_000_000, 7_650_000 + 180_000)
+    # one line: the fee ($0.18) is the sale's, and the cost it took of the 4 that never came comes back
+    assert next(d for d in h.decisions() if d["decision"] == "pnl_correction" and d["side"] == "buy")["fee"] == "$0.18"
+
+
+async def test_pre_v2_buy_fee_in_shares_is_released_at_its_price_alone(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares - 200_000, unconfirmed=True, toldShares=shares)
+    await h.engine.on_fill(fill(), WS)
+    w = h.state.unsettled()[0]
+    w.pop("feeRate", None)  # (from before 1.1.1)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeShares=200_000, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0))
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    with pytest.raises(RuntimeError, match=r"could cost at most \$9\.70"):
+        await h.engine.release_settlement(w["key"], B - 200_000, COST + 1_000_000)
+
+
+async def test_buy_released_with_fewer_shares_after_part_was_sold_splits_by_what_stayed(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, toldShares=shares, feeUnknown=True)
+    await h.engine.on_fill(fill(), WS)
+    booked = int(h.state.position(T1, "1001")["shares"])
+    h.state.reduce(T1, "1001", booked - 2_000_000)  # all but 2 sold
+    h.ex.late_fill = TradeFill(shares=booked - 4_000_000, usdc=4_000_000, orderIds=["o1"], confirmed=Settled(booked - 4_000_000, 4_000_000, 0),
+                               failedShares=4_000_000, feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], booked - 4_000_000, 4_000_000 + 120_000)
+    # 4 never came: the 2 on the books were phantoms — nothing stays, the whole $0.12 corrects the sales' pnl
+    assert h.state.position(T1, "1001") is None
+    # one line: the $0.12 fee is the sales', and the cost they took of shares at the booked price comes back
+    d = next(x for x in h.decisions() if x["decision"] == "pnl_correction" and x["side"] == "buy")
+    assert d["fee"] == "$0.12"
+    assert int(d["pnlMicro"]) == round(float(d["costBack"][1:]) * 1e6) - 120_000
+
+
+async def test_fee_only_buy_released_under_its_settled_price_moves_no_position(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 4_000_000, 4_000_000 * limit // 1_000_000, 0, 4_000_000, unconfirmed=True,
+                                                         toldShares=4_000_000, feeUnknown=True, sharesSettled=True, confirmed=(4_000_000, 4_000_000, 2_040_000, 0))
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=2_040_000, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0), feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    before = h.state.position(T1, "1001")["costUsdc"]
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], 4_000_000, 2_035_000)  # half a cent under: within the slack
+    assert h.state.position(T1, "1001")["costUsdc"] == before
+
+
+async def test_dca_buy_that_never_arrived_gives_back_the_cost_the_sale_took(tmp_path):
+    h = H(tmp_path, LIVE)
+    await h.engine.on_fill(fill(), WS)  # 19 at 0.51: $9.69, settled
+    h.ex.book = replace(h.ex.book, asks=[Level(to_micro("0.90"), to_micro("1000"))])
+    h.ex.buy_result = unconfirmed("o2", told=0)
+    await h.engine.on_fill(fill(txHash="0xb2", logIndex=2, price="0.9"), WS)  # more at 0.90: they will never arrive
+    w = h.state.unsettled()[0]
+    dca = int(w["usdc"])
+    h.state.reduce(T1, "1001", B)  # what the wallet really had (19) is sold
+    left = int(h.state.position(T1, "1001")["costUsdc"])
+    assert left < dca  # the sale took more than its share of cost
+    h.ex.late_fill = TradeFill(orderIds=[], confirmed=Settled(), failedShares=int(w["shares"]), failedUsdc=dca)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    await h.engine.release_settlement(w["key"], 0, 0)
+    assert h.state.position(T1, "1001") is None
+    d = next(x for x in h.decisions() if x["decision"] == "pnl_correction" and x["side"] == "buy")
+    assert d["pnl"] == fmt_usd(dca - left)
+
+
+async def test_a_position_emptied_by_shares_that_never_arrived_leaves_no_buy_holding_it(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, toldShares=shares, feeUnknown=True)
+    await h.engine.on_fill(fill(), WS)  # A: settles, fee unreadable
+    h.ex.buy_result = unconfirmed("o2", told=B)
+    await h.engine.on_fill(fill(txHash="0xb2", logIndex=2), WS)  # B: will fail
+    h.state.reduce(T1, "1001", B)  # the 19 that really arrived (A's) sold
+    h.state.add_confirmed({"target": T1, "tokenId": "1001", "conditionId": "C"}, -B, 0)  # B's never came: emptied
+    assert h.state.position(T1, "1001") is None
+    assert all(u.get("heldShares") == "0" for u in h.state.unsettled())
+
+
+async def test_shares_taken_off_leave_other_buys_holding_no_more_than_it_has(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, toldShares=shares, feeUnknown=True)
+    await h.engine.on_fill(fill(), WS)  # A
+    h.ex.buy_result = unconfirmed("o2", told=B)
+    await h.engine.on_fill(fill(txHash="0xb2", logIndex=2), WS)  # B: will fail
+    h.state.reduce(T1, "1001", B - 2_000_000)  # 17 of the 38 sold: 21 left
+    h.state.add_confirmed({"target": T1, "tokenId": "1001", "conditionId": "C"}, -B, 0)  # B's 19 never came: 2 left
+    assert h.state.position(T1, "1001")["shares"] == "2000000"
+    assert sum(int(u.get("heldShares") or 0) for u in h.state.unsettled()) <= 2_000_000
+
+
+async def test_a_buy_sold_off_that_settled_for_less_gives_back_what_the_sales_took(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B)
+    await h.engine.on_fill(fill(), WS)
+    await h.engine.on_fill(fill(side="SELL"), WS)  # all sold at the booked cost
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0))
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], B, COST - 500_000)  # it really cost $0.50 less
+    d = next(x for x in h.decisions() if x["decision"] == "pnl_correction" and x["side"] == "buy")
+    assert d["pnlMicro"] == "500000"
+
+
+async def test_a_buy_whose_market_resolved_still_gives_back_what_it_cost_less(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B)
+    await h.engine.on_fill(fill(), WS)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0))
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    w = h.state.unsettled()[0]
+    h.state.update_unsettled(w["key"], marketClosed=True)  # (the sweep marked it: its market resolved)
+    await h.engine.release_settlement(w["key"], B, COST - 500_000)
+    d = next(x for x in h.decisions() if x["decision"] == "pnl_correction" and x["side"] == "buy")
+    assert d["pnlMicro"] == "500000"
+
+
+async def test_buy_fewer_shares_history_short_is_released_with_its_fee_given(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = unconfirmed("o1", told=0)
+    await h.engine.on_fill(fill(), WS)
+    pos0 = h.state.position(T1, "1001")
+    booked, c0 = int(pos0["shares"]), int(pos0["costUsdc"])
+    h.state.reduce(T1, "1001", booked * 2 // 5)  # 40% sold
+    h.ex.late_fill = TradeFill(shares=booked, usdc=c0, orderIds=["o1"], confirmed=Settled())
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    settled, price = booked * 4 // 5, c0 * 4 // 5
+    with pytest.raises(RuntimeError, match="--fee"):
+        await h.engine.release_settlement(key, settled, price + 200_000)
+    with pytest.raises(RuntimeError, match="cannot be right"):
+        await h.engine.release_settlement(key, settled, price + 2_000_000, 2_000_000)  # a fee no schedule makes
+    held0 = int(h.state.position(T1, "1001")["costUsdc"])
+    await h.engine.release_settlement(key, settled, price + 200_000, 200_000)
+    pos = h.state.position(T1, "1001")
+    assert int(pos["shares"]) == booked - booked * 2 // 5 - (booked - settled)
+    extra = int(pos["costUsdc"]) - (held0 - (c0 - price))
+    assert 0 < extra < 200_000  # only the held part of the fee
+    assert any(d["decision"] == "late_fee" for d in h.decisions())
+
+
+def test_buy_watches_from_before_share_what_the_position_holds_in_proportion(tmp_path):
+    from pmwallets_copytrade.state import BotState
+
+    def w(key):
+        return {"key": key, "side": "buy", "orderId": key, "target": T1, "tokenId": "1001", "shares": "10000000", "netShares": "10000000", "usdc": "5000000",
+                "bookedAt": 0, "attempts": 0, "nextAt": 0, "sinceMs": 0}
+    (tmp_path / "state.live.json").write_text(json.dumps({
+        "version": 1, "writtenBy": "1.1.0", "feeReserved": True, "processed": [], "handledTx": [], "spend": {"day": "", "usdc": "0"},
+        "positions": {f"{T1}|1001": {"target": T1, "tokenId": "1001", "conditionId": "C", "shares": "10000000", "costUsdc": "5000000", "buyCount": 2, "openedAt": ""}},
+        "pendingOrders": [], "pendingExits": [], "bookedOrderIds": [], "unsettled": [w("a"), w("b")]}))
+    assert [u["heldShares"] for u in BotState(str(tmp_path), "live").unsettled()] == ["5000000", "5000000"]
+
+
+async def test_manual_buy_release_cannot_take_back_a_confirmed_fee_nor_imply_an_impossible_one(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = unconfirmed("o1", told=0)
+    await h.engine.on_fill(fill(), WS)
+    booked = int(h.state.position(T1, "1001")["shares"])
+    part = booked // 2
+    part_usdc = part * 400_000 // 1_000_000  # (filled better than the 0.51 limit)
+    h.ex.late_fill = TradeFill(shares=booked, usdc=booked * 510_000 // 1_000_000, feeUsdc=60_000, orderIds=["o1"], confirmed=Settled(part, part_usdc, 0, 60_000))
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    settled = booked * 4 // 5
+    with pytest.raises(RuntimeError, match="booked for it already|could cost at most"):
+        await h.engine.release_settlement(key, settled, settled * 510_000 // 1_000_000, 0)
+    # what was seen CONFIRMED is exactly what came: the rest of what it cost is fee, and must be a possible one
+    with pytest.raises(RuntimeError, match="more than|could cost at most"):
+        await h.engine.release_settlement(key, part, part_usdc + 600_000)
+    with pytest.raises(RuntimeError, match="the fee is|could cost at most"):
+        await h.engine.release_settlement(key, part, part_usdc + 100_000, 60_000)
+    # nor when as many shares came as were booked: CONFIRMED is exactly them too
+    h2 = H(tmp_path / "b", LIVE)
+    h2.ex.fee_rate = rate
+    h2.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 4_000_000, 1_600_000, 0, 4_000_000, unconfirmed=True, toldShares=4_000_000)
+    await h2.engine.on_fill(fill(), WS)
+    h2.ex.late_fill = TradeFill(shares=4_000_000, usdc=1_600_000, orderIds=["o1"], confirmed=Settled(4_000_000, 1_600_000, 0, 0), failedShares=1_000_000, failedUsdc=400_000)
+    h2.clock["t"] = NOW + 25 * 3600_000
+    await h2.engine.tick()
+    with pytest.raises(RuntimeError, match="more than|could cost at most"):
+        await h2.engine.release_settlement(h2.state.unsettled()[0]["key"], 4_000_000, 2_000_000)
+
+
+async def test_manual_buy_release_fee_read_is_the_fee_and_part_confirmed_caps_the_price(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h = H(tmp_path / "a", LIVE)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 4_000_000, 400_000, 0, 4_000_000, unconfirmed=True, toldShares=4_000_000)
+    await h.engine.on_fill(fill(), WS)  # 4 at 0.10
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=400_000, feeUsdc=18_000, orderIds=["o1"], confirmed=Settled(4_000_000, 400_000, 0, 18_000),
+                               failedShares=1_000_000, failedUsdc=100_000)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match="more than|could cost at most"):
+        await h.engine.release_settlement(key, 4_000_000, 400_000 + 200_000)  # its fee was read: $0.018
+    await h.engine.release_settlement(key, 4_000_000, 400_000 + 18_000)
+    g = H(tmp_path / "b", LIVE)
+    g.ex.fee_rate = rate
+    g.ex.buy_result = unconfirmed("o1", told=0)
+    await g.engine.on_fill(fill(), WS)
+    booked = int(g.state.position(T1, "1001")["shares"])
+    part = booked // 2
+    g.ex.late_fill = TradeFill(shares=booked, usdc=booked * 510_000 // 1_000_000, orderIds=["o1"], confirmed=Settled(part, part // 10, 0), feeUnknown=True)
+    g.clock["t"] = NOW + 25 * 3600_000
+    await g.engine.tick()
+    settled = part + 1_000_000  # half CONFIRMED at 0.10, 1 more at most at the limit
+    with pytest.raises(RuntimeError, match="can have cost|could cost at most"):
+        await g.engine.release_settlement(g.state.unsettled()[0]["key"], settled, settled * 510_000 // 1_000_000, 0)
+    # and without --fee (as many shares as booked): the whole of what it cost is capped the same way
+    with pytest.raises(RuntimeError, match="could cost at most"):
+        await g.engine.release_settlement(g.state.unsettled()[0]["key"], booked, booked * 510_000 // 1_000_000)
+
+
+async def test_manual_buy_release_high_price_fee_bound_by_p_one_minus_p_and_not_none(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+    h.ex.book = replace(h.ex.book, asks=[Level(to_micro("0.95"), to_micro("1000"))])
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, toldShares=shares, feeUnknown=True)
+    await h.engine.on_fill(fill(price="0.95"), WS)
+    n = int(h.state.position(T1, "1001")["shares"])
+    c = int(h.state.position(T1, "1001")["costUsdc"])
+    h.ex.late_fill = TradeFill(shares=n, usdc=c, orderIds=["o1"], confirmed=Settled(n, c, 0), failedShares=1_000_000, failedUsdc=950_000, feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    fee = 50_000 * c * (n - c) // (n * 1_000_000)  # r·c·(1 − c/n): at 0.95, about $0.024 for 10 shares
+    with pytest.raises(RuntimeError, match="more than|at most"):
+        await h.engine.release_settlement(key, n, c + fee * 4 + 30_000)
+    with pytest.raises(RuntimeError, match="at least"):
+        await h.engine.release_settlement(key, n, c, 0)
+    await h.engine.release_settlement(key, n, c + fee)
+
+
+async def test_fee_only_buy_released_with_its_price_alone_is_refused_where_a_fee_is_charged(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 4_000_000, 2_040_000, 0, 4_000_000, unconfirmed=True, toldShares=4_000_000,
+                                                         feeUnknown=True, sharesSettled=True, confirmed=(4_000_000, 4_000_000, 2_040_000, 0))
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(shares=4_000_000, usdc=2_040_000, orderIds=["o1"], confirmed=Settled(4_000_000, 2_040_000, 0), feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    key = h.state.unsettled()[0]["key"]
+    with pytest.raises(RuntimeError, match="at least"):
+        await h.engine.release_settlement(key, 4_000_000, 2_040_000)
+    await h.engine.release_settlement(key, 4_000_000, 2_040_000 + 50_000)  # 0.05 · 0.51 · 0.49 · 4 ≈ $0.05
+
+
+async def test_manual_buy_release_true_fee_over_two_prices_and_joint_cap_at_a_high_limit(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h = H(tmp_path / "a", LIVE)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 10_000_000, 5_000_000, 125_000, 10_000_000, unconfirmed=True, toldShares=20_000_000,
+                                                         confirmed=(10_000_000, 10_000_000, 5_000_000, 125_000))
+    await h.engine.on_fill(fill(), WS)  # 10 at 0.50, fee $0.125 read
+    h.ex.late_fill = TradeFill(shares=20_000_000, usdc=6_000_000, orderIds=["o1"], confirmed=Settled(20_000_000, 6_000_000, 0), feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()  # 10 more at 0.10, its fee unread
+    await h.engine.release_settlement(h.state.unsettled()[0]["key"], 20_000_000, 6_000_000 + 125_000 + 45_000)  # the true $0.17
+    g = H(tmp_path / "b", LIVE)
+    g.ex.book = replace(g.ex.book, asks=[Level(to_micro("0.95"), to_micro("1000"))])
+    g.ex.fee_rate = rate
+    g.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", shares, shares * limit // 1_000_000, 0, shares, unconfirmed=True, toldShares=shares, feeUnknown=True)
+    await g.engine.on_fill(fill(price="0.95"), WS)
+    n = int(g.state.position(T1, "1001")["shares"])
+    g.ex.late_fill = TradeFill(shares=n, usdc=n * 950_000 // 1_000_000, orderIds=["o1"], confirmed=Settled(), feeUnknown=True)
+    g.clock["t"] = NOW + 25 * 3600_000
+    await g.engine.tick()
+    most = n * 950_000 // 1_000_000 + 50_000 * n * 950_000 * 50_000 // 10 ** 18  # n·L + r·n·L(1 − L)
+    with pytest.raises(RuntimeError, match="could cost at most"):
+        await g.engine.release_settlement(g.state.unsettled()[0]["key"], n, most + 100_000)
+
+
+async def test_manual_buy_release_confirmed_fee_unread_and_unconfirmed_at_limit_release_at_true_cost(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+    h.ex.book = replace(h.ex.book, asks=[Level(to_micro("0.95"), to_micro("1000"))])
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 20_000_000, 14_500_000, 0, 20_000_000, unconfirmed=True, toldShares=20_000_000, feeUnknown=True)
+    await h.engine.on_fill(fill(price="0.95"), WS)
+    h.ex.late_fill = TradeFill(shares=20_000_000, usdc=14_500_000, orderIds=["o1"], confirmed=Settled(10_000_000, 5_000_000, 0), feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    w = h.state.unsettled()[0]
+    # 10 at 0.50 (fee 0.125) + 10 at 0.95 (fee 0.02375): $14.64875 in all
+    await h.engine.release_settlement(w["key"], int(w["netShares"]), 14_648_750)
+
+
+async def test_buy_whose_market_comes_within_min_seconds_while_its_fee_is_looked_up_is_skipped(tmp_path):
+    from datetime import datetime, timezone
+    h = H(tmp_path, LIVE)
+    end = datetime.fromtimestamp((NOW + 65_000) / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    h.ex.market_ = replace(h.ex.market_, endDate=end)  # 65 s left; the gate wants 60
+
+    async def slow(cid):
+        h.clock["t"] += 10_000
+        raise RuntimeError("timeout")
+    h.ex.fee_rate = slow
+    await h.engine.on_fill(fill(), WS)
+    assert h.decisions()[-1]["decision"] == "skipped_market"
+    assert len(h.ex.buys) == 0
+
+
+async def test_manual_buy_release_with_part_of_its_fee_booked_keeps_the_joint_cap(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+    h.ex.book = replace(h.ex.book, asks=[Level(to_micro("0.95"), to_micro("1000"))])
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 100_000_000, 95_000_000, 23_750, 100_000_000, unconfirmed=True, toldShares=100_000_000,
+                                                         confirmed=(10_000_000, 10_000_000, 9_500_000, 23_750))
+    await h.engine.on_fill(fill(price="0.95"), WS)
+    h.ex.late_fill = TradeFill(shares=100_000_000, usdc=95_000_000, orderIds=["o1"], confirmed=Settled(10_000_000, 9_500_000, 0), feeUnknown=True)
+    h.clock["t"] = NOW + 25 * 3600_000
+    await h.engine.tick()
+    w = h.state.unsettled()[0]
+    with pytest.raises(RuntimeError, match="could cost at most"):
+        await h.engine.release_settlement(w["key"], int(w["netShares"]), 96_000_000)
+    await h.engine.release_settlement(w["key"], int(w["netShares"]), 95_237_500)  # all at 0.95: 95 + 0.2375
+
+
+async def test_every_pnl_correction_line_carries_its_exact_amount(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = unconfirmed("o1", told=B)
+    await h.engine.on_fill(fill(), WS)
+    await h.engine.on_fill(fill(side="SELL"), WS)
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, feeUsdc=4_000, orderIds=["o1"], confirmed=Settled(B, COST, 0, 4_000))
+    h.clock["t"] += 1_000
+    await h.engine.tick()
+    d = next(x for x in h.decisions() if x["decision"] == "late_fee")
+    assert (d["pnl"], d["pnlMicro"]) == ("$-0.00", "-4000")
+
+
+async def test_fee_only_buy_of_a_fee_free_market_keeps_nothing_reserved(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o1", "filled", 4_000_000, 4_000_000 * limit // 1_000_000, 0, 4_000_000, unconfirmed=True,
+                                                         toldShares=4_000_000, feeUnknown=True, sharesSettled=True, confirmed=(4_000_000, 4_000_000, 2_040_000, 0))
+    await h.engine.on_fill(fill(), WS)
+    assert h.state.reserved_usdc() == 0
+
+
+async def test_operator_cannot_settle_a_buy_for_more_than_it_reserved(tmp_path):
+    h = H(tmp_path, LIVE)
+
+    async def free(cid):
+        return None  # a fee-free market: the price is all it can cost
+    h.ex.fee_rate = free
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("", "unknown", reason="post_error", recheck=True)
+    await h.engine.on_fill(fill(), WS)
+    key = h.state.pending_orders()[0]["key"]
+    with pytest.raises(ValueError, match="above the BUY limit"):
+        await h.engine.reconcile(key, (B, COST + 500_000))
+    with pytest.raises(ValueError, match="above the BUY limit"):
+        await h.engine.reconcile(key, (18_000_000, COST))  # 18 cost $9.18 at most
+    await h.engine.reconcile(key, (B, COST))
+
+
+async def test_late_fill_whose_history_once_showed_more_is_not_fee_only(tmp_path):
+    h = H(tmp_path, LIVE)
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("o9", "none", reason="killed", recheck=True, toldShares=B)
+    await h.engine.on_fill(fill(), WS)
+    h.ex.late_fill = TradeFill(orderIds=[], confirmed=Settled(), failedShares=B + 9_000, failedUsdc=COST)
+    h.clock["t"] += 60_000
+    await h.engine.tick()  # 19.009 seen FAILED
+    h.ex.late_fill = TradeFill(shares=B, usdc=COST, orderIds=["o9"], confirmed=Settled(B, COST, 0), feeUnknown=True)
+    h.clock["t"] += 10 * 60_000
+    await h.engine.tick()  # then 19 CONFIRMED, fee unreadable
+    u = h.state.unsettled()
+    assert not (u and u[0].get("sharesSettled"))
+
+
+async def test_operator_settles_a_buy_with_all_it_cost(tmp_path):
+    from pmwallets_copytrade.polymarket import FeeRate
+    h = H(tmp_path, LIVE)
+
+    async def rate(cid):
+        return FeeRate(0.05, 1.0)  # (what it reserved holds the fee)
+    h.ex.fee_rate = rate
+    h.ex.buy_result = lambda shares, limit: OrderOutcome("", "unknown", reason="post_error", recheck=True)
+    await h.engine.on_fill(fill(), WS)
+    key = h.state.pending_orders()[0]["key"]
+    await h.engine.reconcile(key, (B, COST + 230_000))  # 9.69 + 0.23 fee: within the bound
+    assert h.state.position(T1, "1001")["costUsdc"] == str(COST + 230_000)
 
 
 async def test_settlement_lookups_per_tick_are_capped(tmp_path):

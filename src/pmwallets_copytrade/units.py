@@ -45,10 +45,15 @@ def round_buy_shares(shares: int, price: int) -> int:
     lcm of the two steps."""
     if price <= 0:
         return 0
+    step = buy_share_step(price)
+    return (shares // step) * step
+
+
+def buy_share_step(price: int) -> int:
+    """the grid a BUY's size sits on at `price` (1e-6 shares): whole cents of cost, and 0.01 share"""
     cent_step = 10_000_000_000 // gcd(price, 10_000_000_000)
     share_step = 10_000
-    step = cent_step * share_step // gcd(cent_step, share_step)
-    return (shares // step) * step
+    return cent_step * share_step // gcd(cent_step, share_step)
 
 
 def round_sell_shares(shares: int) -> int:
@@ -70,3 +75,8 @@ def parse_fill_ts(ts: str) -> float:
         return datetime.fromisoformat(iso.replace("Z", "+00:00").replace("z", "+00:00")).timestamp() * 1000
     except ValueError:
         return math.nan
+
+
+def shell_quote(s: str) -> str:
+    """a word the shell passes on as it is (an order key holds `|`)"""
+    return "'" + s.replace("'", "'\\''") + "'"
